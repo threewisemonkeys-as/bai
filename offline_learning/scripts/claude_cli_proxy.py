@@ -199,6 +199,64 @@ def claude_command(cli_path: str, model: str, system_prompt: str,
     ]
 
 
+# ---- the credential's one lineage ------------------------------------------------------
+# An OAuth access token lasts ~8 h and a refresh ROTATES the refresh token. Every request
+# runs on a throwaway copy of the operator's credential, so a CLI that refreshed inside
+# its copy used to take the new tokens with it into rmtree -- leaving the operator's file
+# holding a refresh token the server had already retired. Every later request then failed
+# "OAuth session expired and could not be refreshed", and the limit hold (which catches
+# that too) froze whatever was waiting on the proxy until a human logged in again
+# (22 h on 2026-08-28, 10.7 h on 2026-09-28). Two rules close it:
+#   WRITE-BACK -- a request whose copy comes back fresher than the operator's file is
+#     written back (atomically, under a lock), so a refresh is never lost.
+#   REFRESH-AHEAD -- the proxy itself refreshes the operator's file well before expiry,
+#     one refresh at a time, and holds new requests while the file is inside the margin,
+#     so request CLIs never have a reason to refresh on their own.
+
+def credential_expiry(path: Path) -> float:
+    """When a stored login's access token runs out, as POSIX seconds; 0 if unreadable."""
+    try:
+        oauth = json.loads(path.read_text()).get("claudeAiOauth") or {}
+        return float(oauth.get("expiresAt") or 0) / 1000
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0
+
+
+@contextmanager
+def _credential_lock(credentials_file: Path) -> Iterator[None]:
+    """Serialises writers of the operator's file across processes (proxy restarts, the
+    game harness). Not the CLI's own lock: the CLI never sees this file directly."""
+    import fcntl
+    lock = credentials_file.parent / ".credentials.proxy.lock"
+    with open(lock, "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def write_back_credential(copy: Path, credentials_file: Path) -> bool:
+    """Replace the operator's credential with `copy` if `copy` expires later. True if it
+    did. The copy is only ever a descendant of the operator's file, so later == newer."""
+    fresh = credential_expiry(copy)
+    if not fresh:
+        return False
+    with _credential_lock(credentials_file):
+        if fresh <= credential_expiry(credentials_file):
+            return False
+        staged = credentials_file.with_name(f".credentials.{uuid.uuid4().hex}.tmp")
+        try:
+            shutil.copyfile(copy, staged)
+            staged.chmod(0o600)
+            os.replace(staged, credentials_file)
+        finally:
+            staged.unlink(missing_ok=True)
+    print(f"[proxy] {time.strftime('%H:%M:%S')} credential written back, expires "
+          f"{time.strftime('%m-%d %H:%M', time.localtime(fresh))}", flush=True)
+    return True
+
+
 def _default_credentials_file() -> Path:
     override = os.getenv("CLAUDE_PROXY_CREDENTIALS_FILE")
     if override:
@@ -214,8 +272,10 @@ def isolated_cli_environment(
     runtime_root: Path,
     credentials_file: Path,
     extra_env: dict[str, str] | None = None,
+    force_refresh: bool = False,
 ) -> Iterator[tuple[Path, dict[str, str]]]:
-    """Create request-local config/project state and remove it after the CLI exits."""
+    """Create request-local config/project state and remove it after the CLI exits.
+    force_refresh marks the copy's access token expired, so the CLI must refresh it."""
     request_root = Path(tempfile.mkdtemp(prefix="request-", dir=runtime_root))
     request_root.chmod(0o700)
     config_dir = request_root / "config"
@@ -233,6 +293,10 @@ def isolated_cli_environment(
             destination = config_dir / ".credentials.json"
             shutil.copyfile(credentials_file, destination)
             destination.chmod(0o600)
+            if force_refresh:
+                stored = json.loads(destination.read_text())
+                stored["claudeAiOauth"]["expiresAt"] = 0
+                destination.write_text(json.dumps(stored))
 
         env = os.environ.copy()
         for key in tuple(env):
@@ -265,6 +329,10 @@ def isolated_cli_environment(
         env.update(extra_env or {})
         yield project_dir, env
     finally:
+        try:
+            write_back_credential(config_dir / ".credentials.json", credentials_file)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(f"[proxy] credential write-back failed: {exc!r}", flush=True)
         shutil.rmtree(request_root, ignore_errors=True)
 
 
@@ -273,6 +341,10 @@ def isolated_cli_environment(
 # the JSON payload on stdout). Match the family, not one phrasing.
 LIMIT_RE = re.compile(r"hit your \w+ limit|usage limit|session limit|rate limit|limit (?:will )?reset|resets? \d|resets? at"
                       r"|quota|out of (?:extra )?usage|too many requests", re.IGNORECASE)
+
+
+AUTH_RE = re.compile(r"Failed to authenticate|OAuth (?:session|token)|could not be refreshed"
+                     r"|invalid_grant|Please run /login", re.IGNORECASE)
 
 
 def is_usage_limit(payload: dict[str, Any]) -> bool:
@@ -367,6 +439,12 @@ def create_app(
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     limit_hold_s: float = 2700.0,
     limit_poll_s: float = 300.0,
+    refresh_margin_s: float = 1800.0,
+    refresh_check_s: float = 60.0,
+    refresh_model: str = "claude-haiku-4-5",
+    alert_after_s: float = 900.0,
+    alert_cmd: str | None = None,
+    refresh_backoff_s: float = 120.0,
 ) -> FastAPI:
     if max_concurrency < 1:
         raise ValueError("max_concurrency must be at least 1")
@@ -379,6 +457,80 @@ def create_app(
     )
     resolved_runtime_parent = Path(runtime_parent or tempfile.gettempdir())
     semaphore = asyncio.Semaphore(max_concurrency)
+    refresh_lock = asyncio.Lock()
+    # auth_failing_since: first time a refresh or request failed on authentication, reset
+    # by the next success; alerted: whether that stretch has been reported yet.
+    auth = {"failing_since": None, "alerted": False, "last_refresh": None, "next_try": 0.0}
+
+    def auth_ok() -> None:
+        if auth["failing_since"] is not None:
+            print(f"[proxy] {time.strftime('%H:%M:%S')} authentication recovered after "
+                  f"{time.time() - auth['failing_since']:.0f}s", flush=True)
+        auth["failing_since"], auth["alerted"] = None, False
+
+    def auth_failed(detail: str) -> None:
+        now = time.time()
+        auth["failing_since"] = auth["failing_since"] or now
+        stalled = now - auth["failing_since"]
+        if stalled >= alert_after_s and not auth["alerted"]:
+            auth["alerted"] = True
+            message = (f"claude proxy: authentication failing for {stalled / 60:.0f} min "
+                       f"({detail[:160]}); requests are held. Log in again "
+                       f"(`claude /login`) -- no restart needed.")
+            print(f"[proxy] {time.strftime('%H:%M:%S')} ALERT {message}", flush=True)
+            if alert_cmd:
+                import subprocess
+                subprocess.Popen(alert_cmd, shell=True,
+                                 env={**os.environ, "CLAUDE_PROXY_ALERT": message},
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    async def refresh_credential() -> bool:
+        """One forced refresh of the operator's file through a cheap CLI call; the
+        write-back in isolated_cli_environment lands the new tokens. Caller holds
+        refresh_lock. True if the file now expires outside the margin. After a failure
+        the next attempt waits refresh_backoff_s: a dead login fails every time."""
+        if time.time() < auth["next_try"]:
+            return False
+        before = credential_expiry(resolved_credentials)
+        command = claude_command(resolved_cli, refresh_model, system_prompt)
+        try:
+            _rc, out, err = await run_cli(command, "Reply with OK.",
+                                          {"MAX_THINKING_TOKENS": "0"}, force_refresh=True)
+        except Exception as exc:  # a keepalive must never take the proxy down
+            out, err = "", repr(exc)
+        after = credential_expiry(resolved_credentials)
+        if after > before and after - time.time() > refresh_margin_s:
+            auth["last_refresh"] = time.time()
+            auth_ok()
+            return True
+        detail = scrub_terminal_output(str((parse_cli_json(out) or {}).get("result") or err or out))
+        print(f"[proxy] {time.strftime('%H:%M:%S')} REFRESH FAILED: {detail[:300]!r}", flush=True)
+        auth["next_try"] = time.time() + refresh_backoff_s
+        auth_failed(detail)
+        return False
+
+    def needs_refresh() -> bool:
+        return (resolved_credentials.is_file()
+                and credential_expiry(resolved_credentials) - time.time() < refresh_margin_s)
+
+    async def ensure_fresh() -> None:
+        """Called before every request copies the credential: inside the margin, wait
+        for (or perform) the one refresh instead of letting N request CLIs race to
+        rotate the same refresh token."""
+        if not needs_refresh():
+            return
+        async with refresh_lock:
+            if needs_refresh():
+                await refresh_credential()
+
+    async def keep_fresh() -> None:
+        while True:
+            await asyncio.sleep(refresh_check_s)
+            try:
+                await ensure_fresh()
+            except Exception as exc:
+                print(f"[proxy] keep_fresh error: {exc!r}", flush=True)
+
     @asynccontextmanager
     async def lifespan(api: FastAPI):
         runtime_root = Path(tempfile.mkdtemp(
@@ -387,9 +539,12 @@ def create_app(
         ))
         runtime_root.chmod(0o700)
         api.state.runtime_root = runtime_root
+        keeper = asyncio.create_task(keep_fresh()) if refresh_check_s > 0 else None
         try:
             yield
         finally:
+            if keeper:
+                keeper.cancel()
             shutil.rmtree(runtime_root, ignore_errors=True)
 
     api = FastAPI(title="Isolated Claude CLI subscription proxy", lifespan=lifespan)
@@ -406,6 +561,10 @@ def create_app(
             "claude_cli": resolved_cli,
             "claude_cli_found": executable,
             "credential_file_found": resolved_credentials.is_file(),
+            "credential_expires_in_s": round(credential_expiry(resolved_credentials) - time.time()),
+            "last_refresh": auth["last_refresh"],
+            "auth_failing_for_s": (round(time.time() - auth["failing_since"])
+                                   if auth["failing_since"] else None),
             "max_concurrency": max_concurrency,
             "timeout_s": timeout_s,
             "isolation": {
@@ -419,9 +578,10 @@ def create_app(
         }
 
     async def run_cli(command: list[str], stdin_text: str,
-                      extra_env: dict[str, str] | None = None) -> tuple[int, str, str]:
+                      extra_env: dict[str, str] | None = None,
+                      force_refresh: bool = False) -> tuple[int, str, str]:
         with isolated_cli_environment(
-            api.state.runtime_root, resolved_credentials, extra_env,
+            api.state.runtime_root, resolved_credentials, extra_env, force_refresh,
         ) as (project_dir, env):
             process = await asyncio.create_subprocess_exec(
                 *command,
@@ -466,6 +626,7 @@ def create_app(
                 # or limit_hold_s elapses, then return 503 so the caller's retry re-enters
                 # the hold. A held slot keeps its semaphore, so the whole proxy pauses.
                 while True:
+                    await ensure_fresh()
                     rc, stdout_text, stderr_text = await run_cli(
                         command, stdin_text, extra_env)
                     # parse the JSON regardless of exit status: a session-limit refusal is
@@ -474,9 +635,22 @@ def create_app(
                     limited = (payload is not None and is_usage_limit(payload)) or bool(
                         LIMIT_RE.search(stderr_text + stdout_text))
                     if not limited:
+                        if payload is not None and not payload.get("is_error"):
+                            auth_ok()
                         break
                     waited = time.time() - t_req
                     detail = (payload or {}).get("result") if payload else (stderr_text or stdout_text)
+                    if AUTH_RE.search(str(detail)):
+                        # Not a limit that resets on its own: try the one refresh now
+                        # (a fresh login on disk is picked up by the next copy anyway).
+                        auth_failed(str(detail))
+                        async with refresh_lock:
+                            if not await refresh_credential():
+                                await asyncio.sleep(limit_poll_s)
+                        if waited >= limit_hold_s:
+                            raise HTTPException(status_code=503,
+                                                detail=f"Claude authentication failing; held {waited:.0f}s: {str(detail)[:300]}")
+                        continue
                     print(f"[proxy] {time.strftime('%H:%M:%S')} USAGE LIMIT (held {waited:.0f}s): "
                           f"{str(detail)[:300]!r}", flush=True)
                     if waited >= limit_hold_s:
@@ -523,6 +697,19 @@ def create_app(
     return api
 
 
+def _refresh_settings() -> dict[str, Any]:
+    """Refresh-ahead + alert knobs. CLAUDE_PROXY_REFRESH_CHECK_SECONDS=0 disables the
+    keeper; CLAUDE_PROXY_ALERT_CMD is a shell command run once per auth stall with the
+    message in $CLAUDE_PROXY_ALERT (e.g. a curl to ntfy.sh)."""
+    return {
+        "refresh_margin_s": float(os.getenv("CLAUDE_PROXY_REFRESH_MARGIN_SECONDS", "1800")),
+        "refresh_check_s": float(os.getenv("CLAUDE_PROXY_REFRESH_CHECK_SECONDS", "60")),
+        "refresh_model": os.getenv("CLAUDE_PROXY_REFRESH_MODEL", "claude-haiku-4-5"),
+        "alert_after_s": float(os.getenv("CLAUDE_PROXY_ALERT_AFTER_SECONDS", "900")),
+        "alert_cmd": os.getenv("CLAUDE_PROXY_ALERT_CMD") or None,
+    }
+
+
 app = create_app(
     cli_path=os.getenv("CLAUDE_CLI") or None,
     credentials_file=os.getenv("CLAUDE_PROXY_CREDENTIALS_FILE") or None,
@@ -532,6 +719,7 @@ app = create_app(
     system_prompt=os.getenv("CLAUDE_PROXY_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT),
     limit_hold_s=float(os.getenv("CLAUDE_PROXY_LIMIT_HOLD_SECONDS", "2700")),
     limit_poll_s=float(os.getenv("CLAUDE_PROXY_LIMIT_POLL_SECONDS", "300")),
+    **_refresh_settings(),
 )
 
 
@@ -568,7 +756,8 @@ def main() -> None:
         system_prompt=os.getenv("CLAUDE_PROXY_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT),
         limit_hold_s=float(os.getenv("CLAUDE_PROXY_LIMIT_HOLD_SECONDS", "2700")),
         limit_poll_s=float(os.getenv("CLAUDE_PROXY_LIMIT_POLL_SECONDS", "300")),
-        )
+        **_refresh_settings(),
+    )
     uvicorn.run(direct_app, host=args.host, port=args.port)
 
 
