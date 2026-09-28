@@ -6,6 +6,16 @@ working directory. Only the subscription credential is copied into that temporar
 Claude Code filesystem settings, CLAUDE.md files, memory, tools, hooks, plugins, skills, MCP
 servers, and session persistence are disabled.
 
+Two extras the offline learners need:
+  IMAGES -- a request whose content carries `image_url`/`input_image` parts (data URIs
+    only; the proxy never fetches a URL) is sent through the CLI's stream-json input,
+    which takes Anthropic image blocks. Text-only requests keep the plain --print path
+    byte for byte.
+  `<model>:nothink` -- runs that request with MAX_THINKING_TOKENS=0. Needed because
+    `--effort low` does nothing for Haiku, which otherwise spends ~17k hidden thinking
+    tokens (167 s) on a 20k-char prompt against 1k (13 s) with thinking off. One proxy
+    can then serve a thinking-free scorer and a thinking reflection model at once.
+
     uv run python offline_learning/scripts/claude_cli_proxy.py
     curl -s http://127.0.0.1:8000/healthz
 """
@@ -41,32 +51,68 @@ AUTH_ENV_KEYS = {
 }
 
 
+DATA_URI_RE = re.compile(r"^data:(image/[A-Za-z0-9.+-]+);base64,(.+)$", re.DOTALL)
+IMAGE_MEDIA_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+
+
+def _image_block(part: dict[str, Any]) -> dict[str, Any]:
+    """An OpenAI/responses image part -> an Anthropic image block. Data URIs only: a
+    proxy that fetched remote URLs would make outbound requests on a caller's behalf."""
+    raw = part.get("image_url") or part.get("url") or part.get("image")
+    url = raw.get("url") if isinstance(raw, dict) else raw
+    m = DATA_URI_RE.match(url.strip()) if isinstance(url, str) else None
+    if m is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Image parts must be base64 data URIs (data:image/...;base64,...)",
+        )
+    media_type, data = m.group(1), "".join(m.group(2).split())
+    if media_type not in IMAGE_MEDIA_TYPES:
+        raise HTTPException(status_code=400, detail=f"Unsupported image type: {media_type}")
+    return {"type": "image",
+            "source": {"type": "base64", "media_type": media_type, "data": data}}
+
+
 class ChatMessage(BaseModel):
     role: str
     # OpenAI allows either a plain string or a list of content parts; litellm's
     # responses->chat bridge (what the offline learners send) always uses the list form.
     content: str | list[dict[str, Any]]
 
-    def text(self) -> str:
+    def _split(self) -> tuple[list[str], list[dict[str, Any]]]:
         if isinstance(self.content, str):
-            return self.content
-        parts = []
+            return [self.content], []
+        texts, images = [], []
         for part in self.content:
             kind = part.get("type")
             if kind in ("text", "input_text"):
-                parts.append(str(part.get("text", "")))
+                texts.append(str(part.get("text", "")))
+            elif kind in ("image_url", "input_image"):
+                images.append(_image_block(part))
             else:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Unsupported content part type for the Claude CLI proxy: {kind!r}",
                 )
-        return "\n".join(parts)
+        return texts, images
+
+    def text(self) -> str:
+        return "\n".join(self._split()[0])
+
+    def images(self) -> list[dict[str, Any]]:
+        return self._split()[1]
 
 
 class ChatRequest(BaseModel):
     model: str = "sonnet"
     messages: list[ChatMessage] | None = None
     prompt: str | None = None
+
+
+def render_images(request: ChatRequest) -> list[dict[str, Any]]:
+    """Every image block of the request, in the order the caller listed them -- the
+    order its text refers to them in ("[IMAGE-1 ...]")."""
+    return [block for message in (request.messages or []) for block in message.images()]
 
 
 def render_prompt(request: ChatRequest) -> str:
@@ -103,19 +149,26 @@ def scrub_terminal_output(raw_text: str) -> str:
 
 
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+NOTHINK = "nothink"  # not an effort level: a request-local MAX_THINKING_TOKENS=0
 
 
 def split_model_effort(model: str) -> tuple[str, str | None]:
-    """`claude-opus-5:medium` -> ("claude-opus-5", "medium"); no suffix -> env default
-    CLAUDE_PROXY_EFFORT (unset = the CLI's own default, adaptive thinking)."""
+    """`claude-opus-5:medium` -> ("claude-opus-5", "medium"); `...:nothink` ->
+    (base, "nothink"), which suppresses thinking instead of setting an effort; no
+    suffix -> env default CLAUDE_PROXY_EFFORT (unset = the CLI's own default,
+    adaptive thinking)."""
     base, _, effort = model.partition(":")
     effort = effort or os.getenv("CLAUDE_PROXY_EFFORT", "")
-    if effort and effort not in EFFORT_LEVELS:
+    if effort and effort not in (*EFFORT_LEVELS, NOTHINK):
         raise HTTPException(status_code=400, detail=f"Invalid effort level: {effort!r}")
     return base, (effort or None)
 
 
-def claude_command(cli_path: str, model: str, system_prompt: str) -> list[str]:
+def claude_command(cli_path: str, model: str, system_prompt: str,
+                   stream_json: bool = False) -> list[str]:
+    """The CLI argv. stream_json switches input AND output to stream-json, which is the
+    only input format that carries image blocks; its result arrives as one event of the
+    output stream (parse_cli_json reads either shape)."""
     if not MODEL_RE.fullmatch(model):
         raise HTTPException(status_code=400, detail=f"Invalid Claude model name: {model!r}")
     base, effort = split_model_effort(model)
@@ -126,9 +179,10 @@ def claude_command(cli_path: str, model: str, system_prompt: str) -> list[str]:
         base,
         "--max-turns",
         "1",
-        *(["--effort", effort] if effort else []),
+        *(["--effort", effort] if effort and effort != NOTHINK else []),
+        *(["--input-format", "stream-json", "--verbose"] if stream_json else []),
         "--output-format",
-        "json",
+        "stream-json" if stream_json else "json",
         "--no-session-persistence",
         "--safe-mode",
         "--setting-sources",
@@ -159,6 +213,7 @@ def _default_credentials_file() -> Path:
 def isolated_cli_environment(
     runtime_root: Path,
     credentials_file: Path,
+    extra_env: dict[str, str] | None = None,
 ) -> Iterator[tuple[Path, dict[str, str]]]:
     """Create request-local config/project state and remove it after the CLI exits."""
     request_root = Path(tempfile.mkdtemp(prefix="request-", dir=runtime_root))
@@ -207,6 +262,7 @@ def isolated_cli_environment(
             "DISABLE_ERROR_REPORTING": "1",
             "DISABLE_BUG_COMMAND": "1",
         })
+        env.update(extra_env or {})
         yield project_dir, env
     finally:
         shutil.rmtree(request_root, ignore_errors=True)
@@ -230,10 +286,28 @@ def is_usage_limit(payload: dict[str, Any]) -> bool:
 
 def parse_cli_json(text: str) -> dict[str, Any] | None:
     """The CLI prints its JSON result on stdout even when it exits non-zero (session-limit
-    refusals exit 1). Accept a bare object or one with leading log noise."""
+    refusals exit 1). Accept a bare object, one with leading log noise, or -- under
+    --output-format stream-json -- the `result` event of the event stream."""
     text = text.strip()
     if not text:
         return None
+    if text.lstrip().startswith("{") and "\n" in text:
+        events = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                events.append(obj)
+        result = next((e for e in reversed(events) if e.get("type") == "result"), None)
+        if result is not None:
+            return result
+        if len(events) > 1:  # a stream that ended without its result event
+            return None
     try:
         obj = json.loads(text)
         return obj if isinstance(obj, dict) else None
@@ -305,7 +379,6 @@ def create_app(
     )
     resolved_runtime_parent = Path(runtime_parent or tempfile.gettempdir())
     semaphore = asyncio.Semaphore(max_concurrency)
-
     @asynccontextmanager
     async def lifespan(api: FastAPI):
         runtime_root = Path(tempfile.mkdtemp(
@@ -345,8 +418,11 @@ def create_app(
             },
         }
 
-    async def run_cli(command: list[str], prompt: str) -> tuple[int, str, str]:
-        with isolated_cli_environment(api.state.runtime_root, resolved_credentials) as (project_dir, env):
+    async def run_cli(command: list[str], stdin_text: str,
+                      extra_env: dict[str, str] | None = None) -> tuple[int, str, str]:
+        with isolated_cli_environment(
+            api.state.runtime_root, resolved_credentials, extra_env,
+        ) as (project_dir, env):
             process = await asyncio.create_subprocess_exec(
                 *command,
                 stdin=asyncio.subprocess.PIPE,
@@ -357,7 +433,7 @@ def create_app(
             )
             try:
                 stdout, stderr = await asyncio.wait_for(
-                    process.communicate(prompt.encode("utf-8")), timeout=timeout_s,
+                    process.communicate(stdin_text.encode("utf-8")), timeout=timeout_s,
                 )
             except TimeoutError:
                 process.kill()
@@ -370,7 +446,15 @@ def create_app(
     @api.post("/v1/chat/completions")
     async def chat_completions(request: ChatRequest) -> dict[str, Any]:
         prompt = render_prompt(request)
-        command = claude_command(resolved_cli, request.model, system_prompt)
+        images = render_images(request)
+        command = claude_command(resolved_cli, request.model, system_prompt,
+                                 stream_json=bool(images))
+        # images first, in the caller's order, then the text that refers to them
+        stdin_text = json.dumps({"type": "user", "message": {
+            "role": "user", "content": [*images, {"type": "text", "text": prompt}],
+        }}) + "\n" if images else prompt
+        _base, effort = split_model_effort(request.model)
+        extra_env = {"MAX_THINKING_TOKENS": "0"} if effort == NOTHINK else None
         t_req = time.time()
         t_queue = None
         try:
@@ -382,7 +466,8 @@ def create_app(
                 # or limit_hold_s elapses, then return 503 so the caller's retry re-enters
                 # the hold. A held slot keeps its semaphore, so the whole proxy pauses.
                 while True:
-                    rc, stdout_text, stderr_text = await run_cli(command, prompt)
+                    rc, stdout_text, stderr_text = await run_cli(
+                        command, stdin_text, extra_env)
                     # parse the JSON regardless of exit status: a session-limit refusal is
                     # rc=1 WITH a full JSON payload (is_error, duration_api_ms=0) on stdout
                     payload = parse_cli_json(stdout_text)
@@ -428,7 +513,8 @@ def create_app(
         print(
             f"[proxy] {time.strftime('%H:%M:%S')} model={request.model} "
             f"queue={t_queue or 0:.1f}s wall={time.time() - t_req:.1f}s "
-            f"prompt_chars={len(prompt)} in_tok={u['prompt_tokens']} out_tok={u['completion_tokens']} "
+            f"prompt_chars={len(prompt)} images={len(images)} "
+            f"in_tok={u['prompt_tokens']} out_tok={u['completion_tokens']} "
             f"out_chars={len(result['choices'][0]['message']['content'])} cost=${u['cost']:.4f}",
             flush=True,
         )
@@ -482,7 +568,7 @@ def main() -> None:
         system_prompt=os.getenv("CLAUDE_PROXY_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT),
         limit_hold_s=float(os.getenv("CLAUDE_PROXY_LIMIT_HOLD_SECONDS", "2700")),
         limit_poll_s=float(os.getenv("CLAUDE_PROXY_LIMIT_POLL_SECONDS", "300")),
-    )
+        )
     uvicorn.run(direct_app, host=args.host, port=args.port)
 
 
