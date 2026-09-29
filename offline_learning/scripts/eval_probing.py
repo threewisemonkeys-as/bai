@@ -23,6 +23,19 @@ def main():
     p.add_argument("--forward-modes", default="learned_raw,learned_native,raw,lossless,copy")
     p.add_argument("--reconstruction-modes", default="learned,raw,lossless,constant,hash,shuffled,lossless_inverse,train_mode")
     p.add_argument("--examples", type=int, default=None, help="nested prefix of frozen training examples")
+    p.add_argument("--context-k", type=int, default=None,
+                   help="keep only the last k past transitions (0 = current state only); "
+                        "default: the manifest's full frozen history")
+    p.add_argument("--horizons", default=None,
+                   help="comma-separated subset of the manifest's horizons (default: all of them)")
+    p.add_argument("--knowledge-variants", default="full",
+                   help="comma-separated: full, none, or a variant named in --knowledge-file")
+    p.add_argument("--action-conditions", default="true",
+                   help="comma-separated: true, withheld, replaced")
+    p.add_argument("--knowledge-file", type=Path, default=None,
+                   help="frozen dynamics-text interventions, pinned by digest in the protocol")
+    p.add_argument("--actions-file", type=Path, default=None,
+                   help="frozen action perturbations, pinned by digest in the protocol")
     p.add_argument("--grid-format", default=None,
                    help=f"raw-grid wire format, one of {sorted(FORMATS)} (default: {DEFAULT_FORMAT}); "
                         "'frozen' keeps the original JSON-only wording and strict parser")
@@ -49,7 +62,16 @@ def main():
     split = lambda value: sorted(set(filter(None, value.split(","))))
     if a.grid_format is not None and a.grid_format != "frozen" and a.grid_format not in FORMATS:
         p.error(f"unknown --grid-format {a.grid_format!r}; known: {sorted(FORMATS)} or 'frozen'")
+    interventions = {name: str(path) for name, path in
+                     (("knowledge", a.knowledge_file), ("actions", a.actions_file)) if path}
+    for path in interventions.values():
+        if not Path(path).exists():
+            p.error(f"intervention file not found: {path}")
     config = {"checkpoints": split(a.checkpoints), "arms": split(a.arms),
+        "horizons": sorted({int(h) for h in split(a.horizons or "")}) or None,
+        "context_k": a.context_k,
+        "knowledge_variants": split(a.knowledge_variants), "action_conditions": split(a.action_conditions),
+        "interventions": interventions or None,
         # An absent key means the frozen JSON-only wording, so saved runs keep reproducing
         # their published numbers; prepare() fills in DEFAULT_FORMAT when the flag is absent.
         **({} if a.grid_format is None else {"grid_format":

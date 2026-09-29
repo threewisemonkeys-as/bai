@@ -406,3 +406,61 @@ def test_each_worker_gets_its_own_proxy_and_reasoning_log():
     A.proxy_port_base = 0                       # unset: the single-session default
     assert launch.worker_routing(A, 2) == [
         "--base-url", A.base_url, "--transcript", A.transcript]
+
+
+# --- how the workspace presents a learned perception module -------------------------
+# `perceive()` takes a list, and the number of observations it is handed is not in the
+# bytes of perception.py: a module fit with a history reports different features when
+# called with one frame (60.9% of test states move on the `--perception-history 10`
+# arm). The workspace README is the only place the agent is told which it is, so it is
+# rendered from the run summary rather than fixed -- and at history 1 it must stay the
+# text the published columns were measured with, or those runs stop being comparable.
+
+PUBLISHED_AGENT_RUN = REPO / "logs/2026-09-08/agent_wm_full"
+
+needs_published_readme = pytest.mark.skipif(
+    not list(PUBLISHED_AGENT_RUN.glob("*/*/nlwm/README.md")),
+    reason="needs a published agentic run to compare the shipped README against")
+
+
+@needs_published_readme
+def test_the_history_1_readme_is_the_one_every_published_run_shipped():
+    """Byte-identical, `oldest last` and all. That line contradicts the `[before,
+    after]` example three lines below it, but the reference and FD-exact columns were
+    measured with it; correcting it here would silently re-baseline them."""
+    shipped = sorted(PUBLISHED_AGENT_RUN.glob("*/*/nlwm/README.md"))
+    assert launch.nlwm_readme(1) == shipped[0].read_text()
+    assert len({p.read_text() for p in shipped}) == 1, "the published text is one text"
+
+
+def test_the_readme_states_the_history_the_module_was_fit_with():
+    h10 = launch.nlwm_readme(10)
+    assert "up to 10 recent observations" in h10
+    assert "oldest first" in h10 and "current board last" in h10
+    # the claim that is false for this arm must be gone, not merely contradicted
+    assert "always called it with a ONE-element list" not in h10
+    assert "oldest last" not in h10
+    # and a one-element call is still described as allowed, because the agent may make
+    # one and nothing here should read as a crash warning
+    assert "ONE-element list is allowed" in h10
+
+
+@pytest.mark.parametrize("root,expected", [
+    ("logs/2026-08-24/human_curated", 1),       # the reference NLWM column
+    ("logs/2026-09-19/fdexact", 1),             # FD-exact: trained single-frame
+    ("logs/2026-09-19/human_curated_hist", 10),  # the perception-history arm
+])
+def test_the_trained_history_is_read_from_the_run_summary(root, expected):
+    run = REPO / root / "rexpure"
+    if not run.is_dir():
+        pytest.skip(f"{root} not present")
+    got = {launch.trained_perception_history(d) for d in run.glob("*_s1")}
+    assert got == {expected}
+
+
+def test_a_run_that_predates_the_flag_reads_as_history_1(tmp_path):
+    """No summary at all, and a summary written before the flag existed, both mean the
+    module was fit the old way -- not that the history is unknown."""
+    assert launch.trained_perception_history(tmp_path) == 1
+    (tmp_path / "test_summary_rexpure_seed1.json").write_text('{"inverse_accuracy": 0.7}')
+    assert launch.trained_perception_history(tmp_path) == 1

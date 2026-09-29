@@ -32,6 +32,9 @@ def summarize(rows: list[dict]) -> list[dict]:
         strata = ["all"]
         if row["kind"] == "forward":
             strata.append("changed" if row["changed"] else "unchanged")
+            if row.get("action_sensitive") is not None:
+                strata.append("action_sensitive" if row["action_sensitive"]
+                              else "action_insensitive")
         if not row["seen_in_train"]:
             strata.append("train_unseen_state")
         for checkpoint in row["checkpoints"]:
@@ -75,7 +78,7 @@ def summarize(rows: list[dict]) -> list[dict]:
             "ambiguous_representations": reconstruction_bound["ambiguous_outputs"]
                                          if reconstruction_bound else None,
             "native_static_fraction": sum(r["native_static"] for r in items) / len(items)
-                                      if mode == "learned_native" else None,
+                                      if all(r.get("native_static") is not None for r in items) else None,
             "truncated": sum((r.get("call") or {}).get("finish_reason") == "length" for r in items)})
     return result
 
@@ -99,23 +102,48 @@ def macro_summary(summary: list[dict], games: list[str]) -> list[dict]:
 
 def paired_comparison(rows: list[dict], arm: str, mode: str, horizon: int,
                       metric: str, games: list[str], *, draws=2000, seed=0,
-                      control_arm: str | None = None) -> dict:
+                      control_arm: str | None = None, control_mode: str | None = None,
+                      stratum: str | None = None) -> dict:
     """Shared Exp(1) user weights preserve repeated users across games.
 
     This is a descriptive cluster-weight sensitivity interval for fixed artifacts
     and fixed games, not uncertainty over training seeds or the population of games.
+
+    With `control_mode` the pairing is across conditions at a fixed arm and checkpoint
+    (removing K, editing it, perturbing the actions); otherwise it is across checkpoints
+    or arms as before. `stratum` restricts both sides to the same predeclared subset.
     """
+    if control_mode == mode:
+        raise ValueError("a condition cannot be its own control")
+    control = control_mode or mode
+    control_label = "final" if (control_arm or control_mode) else "first_working"
     left, right = {}, {}
     for row in rows:
-        if row["mode"] != mode or row["horizon"] != horizon:
+        if row["horizon"] != horizon:
             continue
         labels = {c["label"] for c in row["checkpoints"]}
         key = (row["game"], row["query_id"])
-        if row["arm"] == arm and "final" in labels:
+        if row["mode"] == mode and row["arm"] == arm and "final" in labels:
             left[key] = row
-        if row["arm"] == (control_arm or arm) and ("final" if control_arm else "first_working") in labels:
+        if row["mode"] == control and row["arm"] == (control_arm or arm) and control_label in labels:
             right[key] = row
-    base = {"arm": arm, "comparison": f"final minus {control_arm + '/final' if control_arm else 'first_working'}",
+    if stratum:
+        # Membership belongs to the query, not to one side of the pair: filtering each
+        # side independently would silently compare different query sets.
+        member = {"changed": lambda r: bool(r["changed"]),
+                  "unchanged": lambda r: not r["changed"],
+                  "action_sensitive": lambda r: bool(r.get("action_sensitive"))}[stratum]
+        for key in set(left) | set(right):
+            a, b = left.get(key), right.get(key)
+            if a is not None and b is not None and member(a) != member(b):
+                raise ValueError(f"stratum {stratum!r} differs between paired conditions")
+            if not member(a if a is not None else b):
+                left.pop(key, None)
+                right.pop(key, None)
+    comparison = (f"{mode} minus {control_mode}" if control_mode else
+                  f"final minus {control_arm + '/final' if control_arm else 'first_working'}")
+    base = {"arm": arm, "comparison": comparison, "control_mode": control_mode,
+            "stratum": stratum or "all",
             "mode": mode, "horizon": horizon, "metric": metric,
             "interval_method": "global-user exponential-weight sensitivity interval",
             "conditioning": "fixed saved training runs and fixed benchmark games", "draws": draws, "seed": seed}
@@ -147,6 +175,38 @@ def paired_comparison(rows: list[dict], arm: str, mode: str, horizon: int,
             "per_game": per_game, "user_clusters": len(users), "interval_95": interval}
 
 
+# Pairs the removal factorial reads across representations at a fixed dynamics text.
+REPRESENTATION_PAIRS = (("learned_raw", "raw_knowledge"), ("learned_raw@none", "raw_knowledge@none"))
+
+
+def condition_comparisons(rows: list[dict], reference: str, games: list[str], *,
+                          draws=2000) -> list[dict]:
+    """Every perturbed condition against its own unperturbed control, at a fixed arm.
+
+    Conditions are labelled `<mode>@<knowledge variant>#<action condition>`, and a cell
+    with neither perturbation keeps the plain mode name, so a condition's control is its
+    own base mode. Strata are the predeclared ones, never chosen from the scores.
+    """
+    forward = [r for r in rows if r["kind"] == "forward"]
+    base_of = {r["mode"]: r.get("base_mode", r["mode"]) for r in forward}
+    native = {r["mode"] for r in forward if r["target_space"] == "native"}
+    out = []
+    for horizon in sorted({r["horizon"] for r in forward}):
+        at_horizon = {r["mode"] for r in forward if r["horizon"] == horizon}
+        pairs = [(label, base_of[label]) for label in sorted(at_horizon)
+                 if base_of[label] != label and base_of[label] in at_horizon]
+        pairs += [(a, b) for a, b in REPRESENTATION_PAIRS if {a, b} <= at_horizon]
+        for label, control in pairs:
+            metric = "exact" if label in native else "change_f1"
+            strata = [None, "changed"]
+            if any(r.get("action_sensitive") for r in forward if r["mode"] == label):
+                strata.append("action_sensitive")
+            for stratum in strata:
+                out.append(paired_comparison(rows, reference, label, horizon, metric, games,
+                                             draws=draws, control_mode=control, stratum=stratum))
+    return out
+
+
 def report(out: Path, *, plots=True, draws=2000) -> dict:
     prepared, protocol = prepared_protocol(out)
     rows = list(read_jsonl(out / "results.jsonl"))
@@ -168,6 +228,7 @@ def report(out: Path, *, plots=True, draws=2000) -> dict:
         if any(r["horizon"] == 4 for r in rows):
             comparisons.append(paired_comparison(rows, arm, "learned_raw", 4, "change_f1", games,
                                                 draws=draws, control_arm=reference))
+    comparisons += condition_comparisons(rows, reference, games, draws=draws)
     calls = {r["request_key"]: r["call"] for r in rows if r.get("call")}
     cost_values = [(c.get("usage") or {}).get("cost") for c in calls.values()]
     named_summary = [{**r, "game": display_name(r["game"]), "game_id": r["game"]} for r in summary]
@@ -219,7 +280,8 @@ def report(out: Path, *, plots=True, draws=2000) -> dict:
               "Intervals vary user-cluster weights jointly across games. They do not estimate training-seed "
               "uncertainty or establish a causal effect. Per-game details and denominators are in summary.json.", ""]
     for c in comparisons:
-        description = f"{c['arm']}, {c['mode']}, h={c['horizon']}, {c['comparison']}"
+        stratum = "" if c.get("stratum", "all") == "all" else f", {c['stratum']}"
+        description = f"{c['arm']}, {c['mode']}, h={c['horizon']}{stratum}, {c['comparison']}"
         lines.append(f"- {description}: " + (f"delta={c['delta']:+.3f}, interval={c['interval_95']}"
                      if c["complete"] else c["reason"]))
     lines += ["", "## FD-1 versus FD-h", "",

@@ -339,14 +339,28 @@ def example_text(examples: list[tuple[str, str]], contract=None) -> str:
                        for i, (z, x) in enumerate(examples))
 
 
+ACTION_MODES = {"true", "withheld"}
+
+# Withholding hides the identity while keeping the tick count visible, and is deliberately
+# not the same intervention as supplying noop: the model is told an action happened.
+WITHHELD_ACTION = "(withheld: an action was applied; its identity is not supplied)"
+
+
 def forward_prompt(states: list[str], past_actions: list[str], future_actions: list[str],
                    knowledge: str, examples: list[tuple[str, str]], *, native=False,
-                   contract=None) -> str:
-    """The forecast prompt. Without a contract this is the frozen JSON-only wording."""
+                   contract=None, action_mode="true") -> str:
+    """The forecast prompt. Without a contract this is the frozen JSON-only wording.
+
+    `action_mode="true"` reproduces that wording byte for byte. `"withheld"` keeps the
+    tick count and replaces each future action's identity. Replaced actions are not a
+    wording change at all: the caller simply supplies different legal actions.
+    """
     if len(states) != len(past_actions) + 1 or not future_actions:
         raise ValueError("forecast history/action alignment mismatch")
     if native and contract is not None:
         raise ValueError("native forecasts do not use a raw-grid contract")
+    if action_mode not in ACTION_MODES:
+        raise ValueError(f"unknown action mode {action_mode!r}")
     transcript = []
     for i, state in enumerate(states):
         t = i - len(past_actions)
@@ -364,13 +378,21 @@ def forward_prompt(states: list[str], past_actions: list[str], future_actions: l
                   "the complete raw grid as a JSON array of rows of colour strings")
         ask = (f"Predict {output} after ALL actions, including unchanged content.\n"
                "Return only <next_state>YOUR PREDICTION</next_state>. Do not return a plan.")
-    return (f"Predict the state after the supplied {len(future_actions)} actions.\n"
-            f"{SCHEMA_PROMPT}\nWORLD KNOWLEDGE:\n{knowledge or '(empty)'}\n\n"
+    if action_mode == "withheld":
+        header = (f"Predict the state after {len(future_actions)} action(s) whose "
+                  "identities are withheld.\n")
+        action_lines = "\n".join(f"{i + 1}. {WITHHELD_ACTION}"
+                                 for i in range(len(future_actions)))
+    else:
+        header = f"Predict the state after the supplied {len(future_actions)} actions.\n"
+        action_lines = "\n".join(f"{i + 1}. {a}" for i, a in enumerate(future_actions))
+    return (header
+            + f"{SCHEMA_PROMPT}\nWORLD KNOWLEDGE:\n{knowledge or '(empty)'}\n\n"
             "REPRESENTATION EXAMPLES (training states):\n"
             f"{example_text(examples, contract)}\n\n"
             + "\n".join(transcript)
             + "\n\nFUTURE ACTIONS, in order:\n"
-            + "\n".join(f"{i + 1}. {a}" for i, a in enumerate(future_actions))
+            + action_lines
             + "\n\n" + ask)
 
 

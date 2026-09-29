@@ -27,6 +27,7 @@ Usage (the dq8gc double-budget full-batch prompt-fix run):
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import hashlib
 import json
@@ -35,6 +36,8 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+
+IMAGE_POOL = {}
 
 # --------------------------------------------------------------------------------------
 # Data loading + split -- replicated verbatim from validate.py / validate_beliefs.py /
@@ -429,6 +432,10 @@ def movement(x_t, x_t1):
     """Classify a transition by its OBSERVABLE on-grid effect (the only thing any P can see):
       kind = nochange | move | conv | ungrid ; vec = (drow,dcol) of the cell that moved ;
       newly_green = a cell converted gray->green. Used to render the per-row move vector."""
+    # Craftax channels contain categorical IDs, not ARC colour indices.
+    if x_t.startswith("GRID0\n") or x_t.strip().endswith(".png"):
+        return {"vec": None, "newly_green": False,
+                "kind": "nochange" if x_t == x_t1 else "changed", "sig": "craftax"}
     g1, g2 = parse_grid(x_t), parse_grid(x_t1)
     if g1 is None or g2 is None or len(g1) != len(g2):
         return {"vec": None, "newly_green": False, "kind": "ungrid", "sig": "ungrid"}
@@ -476,9 +483,22 @@ def grid_summary(obs):
     """Compact colored-cell render payload for the tooltip (only non-background cells).
     Works for both autumn color-name grids and ARC integer grids; `bg` is the canvas
     fill the renderer paints under the stored cells."""
+    if obs.startswith("GRID0\n"):
+        lines = obs.strip().splitlines()
+        values = {lines[i]: json.loads(lines[i + 1]) for i in range(0, len(lines) - 1, 2)}
+        return {"kind": "layers", "layers": {k: v for k, v in values.items() if k.startswith("GRID")},
+                "vector": values.get("VEC", [])}
+    if obs.strip().endswith(".png") and "\n" not in obs.strip():
+        path = Path(obs.strip())
+        if path.is_file():
+            key = str(path)
+            if key not in IMAGE_POOL:
+                IMAGE_POOL[key] = "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode()
+            return {"kind": "image", "image": key}
+        return {"kind": "text", "text": f"Missing image: {obs}"}
     g = parse_grid(obs)
     if not g:
-        return None
+        return {"kind": "text", "text": obs}
     h, w = len(g), len(g[0]) if g else 0
     bg = _bg_color(g)
     cells = []
@@ -596,7 +616,9 @@ def feature_window(code, tr):
     }
 
 
-def reconstruct_test_prompts(r, raw, tr_i, best_code, best_beliefs, context_k):
+def reconstruct_test_prompts(r, raw, tr_i, best_code, best_beliefs, context_k,
+                             *, id_set_loss=False, env_name=None, actions=None,
+                             perception_history=1):
     """(best_prompt, best_prompt_exact, raw_prompt) for one held-out test record.
 
     best: windowed runs re-run the stored P over the window (exactness checked against the
@@ -606,6 +628,30 @@ def reconstruct_test_prompts(r, raw, tr_i, best_code, best_beliefs, context_k):
     choices = r.get("choices") or []
     fmt_choices = "\n".join(f"- {c}" for c in choices)
     best_prompt, best_exact = "", None
+    if id_set_loss:
+        # The historical copies below predate set loss and Craftax's action enum.
+        from invdyn_core import (INV_SET_TMPL, INV_WINDOW_SET_TMPL, build_window,
+                                 default_knowledge_for, _inverse_transcript as transcript)
+        knowledge = default_knowledge_for(env_name, actions)
+
+        def two_state(record, beliefs):
+            return INV_SET_TMPL.format(
+                beliefs=beliefs.strip() or "(empty)", default_knowledge=knowledge,
+                z_t=record.get("z_t") or "(empty)", z_t1=record.get("z_t1") or "(empty)",
+                choices="\n".join(f"- {c}" for c in record["choices"]))
+
+        if choices and r.get("z_t") != "<image>":
+            if context_k > 0 and tr_i is not None:
+                win, errors = build_window(best_code, tr_i, perception_history)
+                best_prompt = INV_WINDOW_SET_TMPL.format(
+                    beliefs=best_beliefs.strip() or "(empty)", default_knowledge=knowledge,
+                    transcript=transcript(win), choices=fmt_choices)
+                best_exact = (not errors and str(win["z_t"]) == r.get("z_t")
+                              and str(win["z_t1"]) == r.get("z_t1"))
+            elif context_k == 0:
+                best_prompt, best_exact = two_state(r, best_beliefs), True
+        raw_prompt = two_state(raw, "") if raw and raw.get("choices") and raw.get("z_t") != "<image>" else ""
+        return best_prompt, best_exact, raw_prompt
     if tr_i is not None and choices and r.get("z_t") != "<image>":
         if context_k > 0:
             win = feature_window(best_code, tr_i)
@@ -854,6 +900,9 @@ def load_runlog_scores(runlog):
 # --------------------------------------------------------------------------------------
 def build_model(args):
     gdir = Path(args.run_dir)
+    IMAGE_POOL.clear()
+    summary_path = next(gdir.parent.glob("test_summary_rexpure_seed*.json"), None)
+    summary = json.loads(summary_path.read_text()) if summary_path else {}
     val, test, action_pool = reconstruct_split(args)
     candidates = load_candidates(gdir)
     runlog = load_runlog(gdir)
@@ -892,17 +941,27 @@ def build_model(args):
         best_beliefs = tr.get("beliefs") or ""
         recon = [verb(t["tr"].action) for t in test]
         saved = [verb(r["truth"]) for r in recs]
-        verify["ok"] = recon == saved
-        verify["detail"] = f"reconstructed test truths {'==' if verify['ok'] else '!='} test_trace truths"
+        verify["ok"] = recon == saved and all(
+            item["choices"] == rec.get("choices", item["choices"]) for item, rec in zip(test, recs))
+        verify["detail"] = "reconstructed test actions and choices match the saved trace"
+        if not verify["ok"]:
+            raise ValueError(f"Test split does not match saved actions/choices: {trace_path}")
         for i, r in enumerate(recs):
             tr_i = test[i]["tr"] if i < len(test) else None
             raw = raw_by_idx.get(r["idx"])
+            if raw and (raw["truth"] != r["truth"] or raw.get("choices") != r.get("choices")):
+                raise ValueError(f"Raw/learned test trace alignment mismatch at row {r['idx']}")
             best_prompt, best_exact, raw_prompt = reconstruct_test_prompts(
-                r, raw, tr_i, best_code, best_beliefs, getattr(args, "context_k", 0))
+                r, raw, tr_i, best_code, best_beliefs, getattr(args, "context_k", 0),
+                id_set_loss=tr.get("id_metric") == "set", env_name=getattr(args, "env_name", None),
+                actions=args.actions.split(","), perception_history=summary.get("perception_history", 1))
             test_records.append({
                 "idx": r["idx"], "truth": r["truth"], "pred": pred_label(r["pred"]), "correct": r["correct"],
                 "z_t": r.get("z_t", ""), "z_t1": r.get("z_t1", ""), "reasoning": r.get("reasoning", ""),
                 "choices": r.get("choices") or [],
+                "id_score": r.get("id_score", float(r["correct"])),
+                "hit": r.get("hit", r["correct"]), "set_size": r.get("set_size"),
+                "raw_id_score": raw.get("id_score", float(raw["correct"])) if raw else None,
                 "best_prompt": best_prompt, "best_prompt_exact": best_exact,
                 "raw_prompt": raw_prompt,
                 "raw_pred": (pred_label(raw.get("pred")) if raw and raw.get("pred") is not None else None),
@@ -930,15 +989,21 @@ def build_model(args):
     # ---- complete per-cell matrix: score from run_log (authoritative, dense),
     #      predicted action overlaid from the valset store where it exists --------
     rl_scores = load_runlog_scores(runlog)
-    cand_cols = sorted(rl_scores) or sorted({pp for d in valpreds.values() for pp in d})
+    cand_cols = sorted(set(rl_scores) | {pp for d in valpreds.values() for pp in d}
+                       | ({c["idx"] for c in candidates} if preds else set()))
     cells = {}  # (task, prog) -> {score, ok, pred, src}
     for task in range(len(vinfo)):
         truth = vinfo[task]["action"]
         for prog in cand_cols:
             score = rl_scores.get(prog, {}).get(task)
             pred = valpreds.get(task, {}).get(prog)
+            det = preds.get((cand_hash_by_prog.get(prog), vinfo[task]["tr_hash"]))
+            if det:
+                score, pred = det.get("score"), det.get("pred")
             if pred is not None:                       # exact: we know the predicted action
                 ok, label, src = pred_hit(pred, truth), pred_label(pred), "pred"
+                if isinstance(pred, (list, tuple)) and ok and len(pred) != 1:
+                    ok = None  # a hit with several actions earns partial credit
             elif score is not None:                    # derive from composite: >0.5 correct, <0.5 wrong
                 if score > 0.5 + 1e-9:
                     ok, src = True, "score"
@@ -962,6 +1027,8 @@ def build_model(args):
                     "z_t": det.get("z_t", ""), "z_t1": det.get("z_t1", ""),
                     "z_hat": det.get("z_hat", ""), "fd_score": det.get("fd_score"),
                     "fd_reasoning": det.get("fd_reasoning", ""),
+                    **{k: det.get(k) for k in ("id_hit", "id_set_size", "cfd_score", "cfd_pred",
+                       "cfd_ambiguous", "cfd_prompt", "cfd_response", "gate_zeroed")},
                     "score": det.get("score"),
                     # full prompt/response pairs F saw for each objective (windowed runs)
                     "inv_prompt": det.get("inv_prompt", ""), "inv_response": det.get("inv_response", ""),
@@ -994,6 +1061,9 @@ def build_model(args):
     # accepted -> a real candidate node (cand N); rejected/skipped -> a dead-end leaf. Every
     # node carries the proposer's response (new component text) and the feedback shown to it.
     proc = load_process_log(gdir)
+    if not runlog:
+        timeline = [{"i": r.get("i"), "selected": r.get("selected"),
+                     "born": r.get("new_idx"), "val_mean": r.get("new_score")} for r in proc]
     refl_by_comp = load_reflection_calls(gdir)  # {component: [proposer calls in order]}
     refl_ptr = {}  # component -> next-call index (per-component order matches process_log)
     analysis_by_iter = load_analysis_calls(gdir)  # {iteration: [diagnosis calls]}
@@ -1057,12 +1127,75 @@ def build_model(args):
         "test": test_records,
         "test_acc": test_acc,
         "raw_acc": raw_acc,
+        "images": dict(IMAGE_POOL),
+        "objective": summary.get("ablation", {}),
+        "id_metric": summary.get("id_metric"),
     }
 
 
 # --------------------------------------------------------------------------------------
 # HTML (single file, vanilla JS, data embedded)
 # --------------------------------------------------------------------------------------
+OBSERVATION_JS = r"""// Official ARC-AGI-3 palette (arc_agi/rendering.py COLOR_MAP), keyed by integer index.
+const ARC = {0:'#FFFFFF',1:'#CCCCCC',2:'#999999',3:'#666666',4:'#333333',5:'#000000',
+  6:'#E53AA3',7:'#FF7BCC',8:'#F93C31',9:'#1E93FF',10:'#88D8F1',11:'#FFDC00',
+  12:'#FF851B',13:'#921231',14:'#4FCC30',15:'#A356D6'};
+// AutumnBench cell tokens are full CSS color names (white, mediumpurple, gold,
+// darkorange, tan, sandybrown, ...) emitted straight from the game renderer, so
+// returning the name lets the canvas resolve the EXACT game color. ARC grids use
+// integer palette indices instead. Only validated CSS names are returned; anything
+// the browser can't parse falls back to magenta so it stands out as unmapped.
+const _CSSPROBE = document.createElement('span').style;
+const _CSSOK = {};
+function isCssColor(s){
+  if(s in _CSSOK) return _CSSOK[s];
+  _CSSPROBE.color=''; _CSSPROBE.color=s;       // browser rejects invalid -> stays ''
+  return _CSSOK[s] = _CSSPROBE.color!=='';
+}
+// Resolve a cell/background token to a color: numeric -> ARC palette, name -> CSS color.
+function colorOf(tok){
+  if(tok===undefined||tok===null) return 'black';
+  const s=String(tok);
+  if(/^\d+$/.test(s)) return ARC[+s]||'#e6e';
+  return isCssColor(s) ? s : '#e6e';
+}
+function drawGrid(g, scale){
+  if(!g) return null;
+  if(g.kind==='image'){
+    const im=document.createElement('img'); im.src=D.images[g.image]; im.alt='Craftax observation';
+    im.style.cssText='max-width:260px;max-height:400px;image-rendering:pixelated'; return im;
+  }
+  if(g.kind==='text'){const pre=document.createElement('pre');pre.textContent=g.text;return pre;}
+  if(g.kind==='layers'){
+    const box=document.createElement('div');box.style.width='198px';
+    for(const [label,rows] of Object.entries(g.layers)){
+      const title=document.createElement('div');title.textContent=label+' (categorical IDs)';box.appendChild(title);
+      const px=18,cv=document.createElement('canvas');cv.width=rows[0].length*px;cv.height=rows.length*px;
+      const ctx=cv.getContext('2d');ctx.font='10px monospace';ctx.textAlign='center';ctx.textBaseline='middle';
+      rows.forEach((row,r)=>row.forEach((v,c)=>{ctx.fillStyle='hsl('+((v*67)%360)+' 35% 88%)';ctx.fillRect(c*px,r*px,px-1,px-1);
+        ctx.fillStyle='#17202a';ctx.fillText(v,c*px+px/2,r*px+px/2)}));box.appendChild(cv);
+    }
+    const details=document.createElement('details'),summary=document.createElement('summary'),pre=document.createElement('pre');
+    summary.textContent='VEC · '+g.vector.length+' values';pre.textContent=g.vector.map((v,i)=>i+': '+v).join('\n');
+    details.append(summary,pre);box.appendChild(details);return box;
+  }
+  // Shrink large frames (ARC is 64x64) so before/after pairs fit the tooltip/panel.
+  const MAXDIM=300;
+  let px = scale||10;
+  if(g.w*px > MAXDIM) px = Math.max(2, Math.floor(MAXDIM/g.w));
+  const cv = document.createElement('canvas'); cv.width=g.w*px; cv.height=g.h*px;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = colorOf(g.bg!==undefined?g.bg:'black'); ctx.fillRect(0,0,cv.width,cv.height);
+  for(const [r,c,col] of g.cells){ ctx.fillStyle = colorOf(col); ctx.fillRect(c*px,r*px,px,px); }
+  if(g.w<=32 && px>=5){  // gridlines only when cells are big enough to be legible
+    ctx.strokeStyle='#0003'; for(let i=0;i<=g.w;i++){ctx.beginPath();ctx.moveTo(i*px,0);ctx.lineTo(i*px,cv.height);ctx.stroke();}
+    for(let i=0;i<=g.h;i++){ctx.beginPath();ctx.moveTo(0,i*px);ctx.lineTo(cv.width,i*px);ctx.stroke();}
+  }
+  return cv;
+}
+"""
+
+
 HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>Optimisation viewer — __TITLE__</title>
 <style>
@@ -1127,26 +1260,27 @@ HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <div id="verify"></div></header>
 <div class="wrap">
  <h2 style="margin-top:0">Optimisation progress</h2>
- <div class="legend">Every search iteration's newly proposed candidate, scored on that iteration's minibatch (not the full val set) — points are noisy step to step.
+ <div class="legend">Every search iteration's newly proposed candidate, scored on that iteration's scoring batch. REx runs use the full training set.
   <span style="color:#06c">● accepted</span> into the candidate pool, <span style="color:#c7cbd1">● rejected/skipped</span>. The bold line tracks the best accepted score seen so far.</div>
  <div id="progresschart"></div>
 
- <div class="legend">Headline view: rows = val transitions, columns = <b>every candidate</b> produced over the whole run (not one iteration), in birth order.
-  Green = action predicted correctly, red = wrong, <span style="background:#fff2cc">amber</span> = composite exactly 0.5 (action undetermined), gray = not evaluated.
-  Cells show the predicted action where it was stored, otherwise the composite score (>0.5 ⟹ correct action). Coverage is complete because it's read from <code>run_log.json</code>'s per-instance scores.
+ <div class="legend">Headline view: rows = training / validation transitions, columns = <b>every candidate</b> produced over the whole run (not one iteration), in birth order.
+  Choose objective, ID, contrastive FD or predicted actions. Green = full credit, red = near-zero credit, <span style="background:#fff2cc">amber</span> = partial or undetermined, gray = not evaluated.
+  In action mode, green means a correct singleton. Click for the separate ID, contrastive FD and composite scores. Scores come from <code>predictions.jsonl</code> or historical <code>run_log.json</code>.
   Cells with a <span style="color:#06c">▸ blue corner</span> have a logged prediction — <b>click</b> to see the inverse-dynamics chain (predicted action + reasoning) and the forward prediction (predicted next features vs true, fd_score) that produced the score. Hover any row header or cell.</div>
 
  <h2>Transition × Candidate matrix</h2>
+ <label>Display <select id="matrixMetric"><option value="prediction">predicted actions</option><option value="score">training objective</option><option value="id_score">ID score</option><option value="cfd_score">contrastive FD score</option></select></label>
  <table class="matrix"><thead><tr><th class="rowhdr">transition (true action)</th><th>move</th><th id="colhdr"></th></tr></thead>
  <tbody id="mbody"></tbody></table>
 
  <h2>Iteration timeline</h2>
- <table class="tl"><thead><tr><th>iter</th><th>selected parent</th><th>candidate born</th><th>full-val mean</th></tr></thead><tbody id="tlbody"></tbody></table>
+ <table class="tl"><thead><tr><th>iter</th><th>selected parent</th><th>candidate born</th><th>candidate score</th></tr></thead><tbody id="tlbody"></tbody></table>
 
  <h2>Search process tree</h2>
  <div class="legend" id="treelegend">Every proposal over the whole run, hung off the parent candidate it was mutated from.
-  <span class="tnode tk-accepted" style="position:static;display:inline-block">cand N</span> = accepted (passed the subsample gate);
-  <span class="tnode tk-rejected" style="position:static;display:inline-block">iN ✗</span> = <b>rejected dead end</b> (proposed but not better on the subsample);
+  <span class="tnode tk-accepted" style="position:static;display:inline-block">cand N</span> = added to the candidate pool;
+  <span class="tnode tk-rejected" style="position:static;display:inline-block">iN ✗</span> = <b>rejected proposal</b>;
   <span class="tnode tk-skipped" style="position:static;display:inline-block">iN ✗</span> = skipped (empty/failed proposal).
   <b>Click any node</b> to see the proposer's response (new component text) and the full proposer call (prompt + response) that produced it.</div>
  <div id="tree"></div>
@@ -1173,45 +1307,7 @@ const vr = D.verify;
 const vdiv = document.getElementById('verify');
 if (vr.ok !== null){ vdiv.innerHTML = '<span class="verify '+(vr.ok?'v-ok':'v-bad')+'">alignment check: '+vr.detail+'</span>'; }
 
-// Official ARC-AGI-3 palette (arc_agi/rendering.py COLOR_MAP), keyed by integer index.
-const ARC = {0:'#FFFFFF',1:'#CCCCCC',2:'#999999',3:'#666666',4:'#333333',5:'#000000',
-  6:'#E53AA3',7:'#FF7BCC',8:'#F93C31',9:'#1E93FF',10:'#88D8F1',11:'#FFDC00',
-  12:'#FF851B',13:'#921231',14:'#4FCC30',15:'#A356D6'};
-// AutumnBench cell tokens are full CSS color names (white, mediumpurple, gold,
-// darkorange, tan, sandybrown, ...) emitted straight from the game renderer, so
-// returning the name lets the canvas resolve the EXACT game color. ARC grids use
-// integer palette indices instead. Only validated CSS names are returned; anything
-// the browser can't parse falls back to magenta so it stands out as unmapped.
-const _CSSPROBE = document.createElement('span').style;
-const _CSSOK = {};
-function isCssColor(s){
-  if(s in _CSSOK) return _CSSOK[s];
-  _CSSPROBE.color=''; _CSSPROBE.color=s;       // browser rejects invalid -> stays ''
-  return _CSSOK[s] = _CSSPROBE.color!=='';
-}
-// Resolve a cell/background token to a color: numeric -> ARC palette, name -> CSS color.
-function colorOf(tok){
-  if(tok===undefined||tok===null) return 'black';
-  const s=String(tok);
-  if(/^\d+$/.test(s)) return ARC[+s]||'#e6e';
-  return isCssColor(s) ? s : '#e6e';
-}
-function drawGrid(g, scale){
-  if(!g) return null;
-  // Shrink large frames (ARC is 64x64) so before/after pairs fit the tooltip/panel.
-  const MAXDIM=300;
-  let px = scale||10;
-  if(g.w*px > MAXDIM) px = Math.max(2, Math.floor(MAXDIM/g.w));
-  const cv = document.createElement('canvas'); cv.width=g.w*px; cv.height=g.h*px;
-  const ctx = cv.getContext('2d');
-  ctx.fillStyle = colorOf(g.bg!==undefined?g.bg:'black'); ctx.fillRect(0,0,cv.width,cv.height);
-  for(const [r,c,col] of g.cells){ ctx.fillStyle = colorOf(col); ctx.fillRect(c*px,r*px,px,px); }
-  if(g.w<=32 && px>=5){  // gridlines only when cells are big enough to be legible
-    ctx.strokeStyle='#0003'; for(let i=0;i<=g.w;i++){ctx.beginPath();ctx.moveTo(i*px,0);ctx.lineTo(i*px,cv.height);ctx.stroke();}
-    for(let i=0;i<=g.h;i++){ctx.beginPath();ctx.moveTo(0,i*px);ctx.lineTo(cv.width,i*px);ctx.stroke();}
-  }
-  return cv;
-}
+__OBSERVATION_JS__
 function gridsHtml(){ return ''; }
 function showTip(html, grids, e){
   tip.innerHTML = html;
@@ -1287,7 +1383,7 @@ function openPanel(v,p,cell){
   h+='<div class="sec si-inv"><h4>Inverse dynamics — recover the action</h4>'+
      winNote+
      '<div class="kv">predicted action: <b>'+esc(d.pred==null?'?':d.pred)+'</b> · truth <b>'+v.action+'</b> · '+
-        '<span class="'+(idok?'ok2':'bad2')+'">id_score '+fmt(d.id_score)+(idok?' ✓ correct':' ✗ wrong')+'</span></div>'+
+        '<span class="'+(idok?'ok2':'bad2')+'">id_score '+fmt(d.id_score)+(idok?' · full credit':d.id_hit?' · partial set credit':' · no full credit')+'</span></div>'+
      '<div class="kv">P(X_t) features:</div><pre>'+esc(d.z_t||'(empty)')+'</pre>'+
      '<div class="kv">P(X_t+1) features:</div><pre>'+esc(d.z_t1||'(empty)')+'</pre>'+
      '<div class="kv">decoder reasoning:</div><pre>'+esc(d.reasoning||'(none)')+'</pre>'+
@@ -1301,7 +1397,15 @@ function openPanel(v,p,cell){
        (d.fd_reasoning?'<div class="kv">judge reasoning:</div><pre>'+esc(d.fd_reasoning)+'</pre>':'')+
        promptResp('full prompt F saw (forward)', d.fwd_prompt, d.fwd_response)+'</div>';
   }
-  h+='<div class="sec"><h4>Composite</h4><div class="kv">score = (1−w)·id_score + w·fd_score = <b>'+fmt(d.score)+'</b></div></div>';
+  if(d.cfd_score!==null && d.cfd_score!==undefined){
+    h+='<div class="sec si-fwd"><h4>Contrastive forward dynamics</h4>'+
+      '<div class="kv">score <b>'+fmt(d.cfd_score)+'</b> · selected option '+fmt(d.cfd_pred)+
+      ' · ambiguous candidates: '+(d.cfd_ambiguous?'yes':'no')+'</div>'+
+      promptResp('saved contrastive FD prompt + response',d.cfd_prompt,d.cfd_response)+'</div>';
+  }
+  h+='<div class="sec"><h4>Composite</h4><div class="kv">saved objective score <b>'+fmt(d.score)+'</b>'+
+    ((D.objective||{}).composite?' · rule: '+esc(D.objective.composite):'')+
+    (d.gate_zeroed?' · zeroed by the constant-perception gate':'')+'</div></div>';
   panel.innerHTML=h; panel.style.display='block';
   if(hasWin){ drawWindow(document.getElementById('winInv'), v.window, 'inverse');
     if(d.z_hat) drawWindow(document.getElementById('winFwd'), v.window, 'forward'); }
@@ -1315,6 +1419,10 @@ for(const p of D.cand_cols){ const th=document.createElement('th'); const c=D.ca
   th.innerHTML='cand '+p+(c&&c.role?'<div class="role r-'+c.role.replace(/\s/g,'')+'">'+c.role+'</div>':'');
   headRow.appendChild(th); }
 const mbody=document.getElementById('mbody');
+const matrixMetric=document.getElementById('matrixMetric');
+if((D.objective||{}).contrastive_fd)matrixMetric.value='score';
+function renderMatrix(){
+mbody.innerHTML='';
 for(const v of D.val){
   const tr=document.createElement('tr');
   const hdr=document.createElement('td'); hdr.className='rowhdr';
@@ -1325,7 +1433,11 @@ for(const v of D.val){
   const mv=document.createElement('td'); mv.className='mv'; mv.textContent=v.move.vec?('('+v.move.vec[0]+','+v.move.vec[1]+')'):'·'; tr.appendChild(mv);
   for(const p of D.cand_cols){ const td=document.createElement('td'); const k=v.task+','+p; const cell=D.cells[k];
     if(!cell){ td.className='cell na'; td.textContent='–'; }
-    else{ const cls = cell.ok===true?'ok':(cell.ok===false?'bad':'ambig'); td.className='cell '+cls+(cell.det?' has-det':''); td.textContent=cell.label;
+    else{ const metric=matrixMetric.value;
+      const value=metric==='score'?cell.score:(cell.det||{})[metric];
+      const cls=metric==='prediction'?(cell.ok===true?'ok':cell.ok===false?'bad':'ambig'):
+        (value==null?'na':value>=1-1e-9?'ok':value<0.003?'bad':'ambig');
+      td.className='cell '+cls+(cell.det?' has-det':'');td.textContent=metric==='prediction'?cell.label:fmt(value);
       const predtxt = cell.pred!=null ? ('predicted <b>'+cell.pred+'</b>') : ('composite score <b>'+(cell.score!=null?cell.score.toFixed(3):'?')+'</b> ('+(cell.ok===true?'action correct':cell.ok===false?'action wrong':'undetermined')+')');
       td.onmousemove=e=>showTip('cand '+p+' on t'+v.task+': '+predtxt+' · truth <b>'+v.action+'</b><br><span style="color:#889">source: '+cell.src+(cell.src!=='pred'?' (derived from composite ID+FD; exact action not stored)':'')+'</span>'+(cell.det?'<br><b style="color:#06c">click to see the prediction (inverse + forward) that produced this score</b>':''),null,e);
       td.onmouseleave=hideTip;
@@ -1333,11 +1445,15 @@ for(const v of D.val){
     tr.appendChild(td); }
   mbody.appendChild(tr);
 }
+}
+matrixMetric.onchange=renderMatrix;renderMatrix();
 
 // ---- optimisation progress chart (every iteration's minibatch score, best-so-far envelope) ----
 (function(){
   const host = document.getElementById('progresschart');
   const pts = (D.timeline || []).filter(t => t.val_mean != null);
+  const seed=D.candidates.find(c=>c.idx===0);
+  if(seed&&seed.score!=null&&!pts.some(p=>p.i===0))pts.unshift({i:0,selected:null,born:0,val_mean:seed.score});
   if(!pts.length){ host.innerHTML = '<div style="color:#778;font-size:12px">No <code>run_log.json</code> for this run — nothing to plot.</div>'; return; }
   const NS = 'http://www.w3.org/2000/svg';
   const W = 1400, H = 200, ML = 40, MR = 12, MT = 10, MB = 24;
@@ -1384,7 +1500,7 @@ for(const v of D.val){
     c.style.cursor = 'pointer';
     c.addEventListener('mouseenter', e => showTip(
       'iter ' + p.i + (p.born != null ? ' — accepted as cand ' + p.born : ' — not accepted (parent cand ' + p.selected + ')') +
-      '<br>minibatch mean score: <b>' + p.val_mean.toFixed(3) + '</b>', null, e));
+      '<br>candidate score: <b>' + p.val_mean.toFixed(3) + '</b>', null, e));
     c.addEventListener('mouseleave', hideTip);
     svg.appendChild(c);
   }
@@ -1421,10 +1537,10 @@ function openProc(node){
     '<div class="sub">iteration '+node.i+' · mutated from <b>cand '+node.selected+'</b>'+
       (node.comp&&node.comp.length?(' · updated <b>'+node.comp.join(', ')+'</b>'):'')+'</div>';
   // scores
-  h+='<div class="sec"><h4>Subsample gate</h4>'+
-     '<div class="kv">parent full-val score: <b>'+fmt(node.selected_score)+'</b></div>'+
-     '<div class="kv">subsample before→after:'+(deltaSpan(node.old_score,node.new_score)||' <b>'+fmt(node.new_score)+'</b>')+
-       (accepted?' — passed, added to pool':(node.kind==='rejected'?' — not better, rejected':' — skipped'))+'</div>'+
+  h+='<div class="sec"><h4>Proposal score</h4>'+
+     '<div class="kv">selected parent score: <b>'+fmt(node.selected_score)+'</b></div>'+
+     '<div class="kv">candidate score:'+(deltaSpan(node.old_score,node.new_score)||' <b>'+fmt(node.new_score)+'</b>')+
+       (accepted?' — added to pool':(node.kind==='rejected'?' — rejected':' — skipped'))+'</div>'+
      (node.reason?'<div class="kv" style="color:#778">'+esc(node.reason)+'</div>':'')+'</div>';
   // proposer response (new component text), per component
   const prop=node.proposed||{};
@@ -1499,12 +1615,12 @@ for(const c of D.candidates){ const d=document.createElement('div'); d.className
     '<div class="gtitle">world_knowledge'+(c.world_knowledge?'':' (empty)')+'</div>'+(c.world_knowledge?'<pre>'+esc(c.world_knowledge)+'</pre>':'')+
     '<div class="gtitle">perception</div><pre>'+esc(c.perception)+'</pre>';
   cc.appendChild(d); }
-function esc(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
+function esc(s){ return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
 
 // ---- test rows ----
 const _pct=v=>(v===null||v===undefined)?'—':(v*100).toFixed(0)+'%';
 const ta=document.getElementById('testacc');
-if(ta){ ta.innerHTML='— best candidate <b>'+_pct(D.test_acc)+'</b> vs raw-frame baseline <b>'+_pct(D.raw_acc)+'</b>'; }
+if(ta){ ta.innerHTML=(D.id_metric==='set'?'— normalized ID set score ':'— accuracy ')+'best candidate <b>'+_pct(D.test_acc)+'</b> vs raw-frame baseline <b>'+_pct(D.raw_acc)+'</b>'; }
 const tb=document.getElementById('testbody');
 // side panel for one held-out test row: the transition (with its K-step context window
 // rendered as images) + full decoder prompt/response for BOTH the best candidate and the
@@ -1536,7 +1652,8 @@ function openTest(r,ri){
       :'<div class="kv" style="color:#778">prompt rebuilt deterministically from the stored P/beliefs/choices'+(r.best_prompt_exact?' (verified against the stored features)':'')+'</div>');
   h+='<div class="sec si-inv"><h4>Best candidate — prediction</h4>'+
      '<div class="kv">predicted <b>'+esc(r.pred)+'</b> · truth <b>'+esc(r.truth)+'</b> · <span class="'+(r.correct?'ok2':'bad2')+'">'+(r.correct?'✓ correct':'✗ wrong')+'</span></div>'+
-     '<div class="kv">P(X_t) features:</div><pre>'+esc(r.z_t||'(empty)')+'</pre>'+
+     '<div class="kv">ID score '+fmt(r.id_score)+' · raw ID score '+fmt(r.raw_id_score)+'</div>'+
+    '<div class="kv">P(X_t) features:</div><pre>'+esc(r.z_t||'(empty)')+'</pre>'+
      '<div class="kv">P(X_t+1) features:</div><pre>'+esc(r.z_t1||'(empty)')+'</pre>'+
      bnote+
      ((r.best_prompt||r.reasoning)?promptResp('full prompt + response (best candidate)', r.best_prompt, r.reasoning)
@@ -1565,6 +1682,8 @@ function openTest(r,ri){
   tb.appendChild(tr); });
 </script></body></html>"""
 
+
+HTML = HTML.replace("__OBSERVATION_JS__", OBSERVATION_JS)
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1601,12 +1720,13 @@ def main():
     )
     ap.add_argument("--pin-train-idx", default="",
                     help="must match the run: comma-separated original transition indices pinned into train")
+    ap.add_argument("--env-name", default=None, help="environment-specific prompt knowledge, e.g. craftax")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
     model = build_model(args)
     out = Path(args.out) if args.out else Path(args.run_dir).parent / "optim_viz.html"
-    html = HTML.replace("__TITLE__", model["title"]).replace("__DATA__", json.dumps(model))
+    html = HTML.replace("__TITLE__", model["title"]).replace("__DATA__", json.dumps(model).replace("</", "<\\/"))
     out.write_text(html)
     v = model["verify"]
     print(f"[viz] wrote {out}")

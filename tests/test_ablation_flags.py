@@ -288,7 +288,7 @@ def test_composite_terms(no_id, cfd, expected):
 ID_LEAKS = re.compile(
     r"predicted action|IDENTIFY THIS|INVERSE|inverse-dynamics mistake"
     r"|could not be recovered|not recoverable|Correctly identified"
-    r"|action guessable", re.I)
+    r"|action guessable|Action identification|action: F answered|action: correct", re.I)
 
 
 @pytest.mark.parametrize("comp", ["perception", "world_knowledge"])
@@ -352,11 +352,6 @@ def test_no_id_restates_the_proposer_task():
         assert C._NO_ID_BANNED.search(base["perception"]), "reference IS ID-framed"
 
 
-def test_template_swap_fails_loudly_if_a_sentence_moves():
-    with pytest.raises(RuntimeError, match="no longer contains"):
-        C._apply_no_id_swaps("perception", "a template that says nothing of the sort")
-
-
 # ------------------------------------------------------------ --no-beliefs wiring
 def test_no_beliefs_drops_the_component_and_pins_the_selector():
     sel = C.SingleComponentSelector("perception")
@@ -375,6 +370,11 @@ def test_no_beliefs_drops_the_component_and_pins_the_selector():
     # FD term, so without --contrastive-fd there is nothing left for --no-id to keep
     (["--no-id", "--fd-scorer", "none"], "removes the only term"),
     (["--no-id", "--fd-weight", "0"], "removes the only term"),
+    # --f-image lets F read the pixels itself, so the ID number stops being a
+    # measurement of P; --image-mode (what the PROPOSER sees) does not, and the
+    # pixel arm needs it
+    (["--id-set-loss", "--f-image"], "does not support --f-image"),
+    (["--image-window", "0"], "only applies with --image-mode"),
 ])
 def test_rejected_ablation_flag_combinations(argv, msg, tmp_path, capsys):
     parser = R.build_parser()
@@ -390,6 +390,9 @@ def test_rejected_ablation_flag_combinations(argv, msg, tmp_path, capsys):
     ["--cfd-test", "--contrastive-fd"],
     ["--no-beliefs"],
     ["--no-perception"],
+    # the craftax pixel arm: the proposer is shown the frames, the objective is
+    # unchanged, and the raw-frame baseline is scored by predict_action_set_img
+    ["--id-set-loss", "--image-mode", "--image-window", "0"],
 ])
 def test_accepted_ablation_flag_combinations(argv, tmp_path):
     parser = R.build_parser()

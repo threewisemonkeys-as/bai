@@ -253,6 +253,9 @@ archive/data/stepwise_eb_runs/
 # Derived from basis_data.zip via offline_learning/human_replay.py (221M, regenerable)
 offline_learning/human_data/
 
+# Derived from ~/craftax-human/run*.pbz2 via offline_learning/craftax_drive.py (regenerable)
+offline_learning/craftax_data/
+
 # Redundant with the tracked autumn_programs/ sources
 autumn_programs_55.zip
 
@@ -261,6 +264,8 @@ autumn_programs_55.zip
 # Claude-Code-on-Autumn harness (github: threewisemonkeys-as/arc-code).
 paper/
 cc_autumn/autumn-code/
+# The grid-game (ARC-AGI-3) harness: its own git repo, not yet a submodule.
+cc_grid/grid-code/
 
 # cc_autumn: regenerable, multi-megabyte viewer payloads and export bundles.
 # The small result JSONs and board.html ARE tracked.

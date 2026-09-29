@@ -8,8 +8,10 @@ This module has no external optimizer dependency; it is the single backend for r
 frontier mode. See rex_search for the search loop (faithful REx, Tang et al. 2024).
 """
 import argparse
+import ast
 import asyncio
 import base64
+import builtins
 import difflib
 import functools
 import hashlib
@@ -85,6 +87,7 @@ class Image:
                 "image_url": {"url": f"data:{self.media_type};base64,{self.base64_data}"}}
 
 
+from diff_utils import apply_unified_diff, looks_like_unified_diff  # noqa: E402
 from forward_objective import (  # noqa: E402
     judge_score,
     judge_score_reasoned,
@@ -129,10 +132,13 @@ from validate import (  # noqa: E402
 # build the learning signal / ground-truth change. (See module docstring.)
 # ---------------------------------------------------------------------------
 def parse_grid(raw: str):
-    """Parse the first grid out of an observation. Handles two formats:
+    """Parse the first grid out of an observation. Handles three formats:
     - AutumnBench: a JSON 2D array of color strings  [["black","gold",...],[...]]
     - ARC-AGI-3:   '<grid_0>' then integer rows on separate lines  [5, 5, 5, ...]
+    - hexgrid:     rows of hex digits, one character per cell (the grid harness)
     """
+    if is_hexgrid(raw):
+        return [[int(c, 16) for c in row] for row in raw.split()]
     if "<grid_" in raw:  # ARC integer grid: take the first <grid_k> block
         start = raw.find("<grid_")
         block = raw[start:]
@@ -151,6 +157,17 @@ def parse_grid(raw: str):
         return json.loads(raw[s:e])
     except Exception:  # noqa: BLE001
         return None
+
+
+_HEXGRID_RE = re.compile(r"\A\s*(?:[0-9a-f]{8,}\n){7,}[0-9a-f]{8,}\s*\Z")
+
+
+def is_hexgrid(raw: str) -> bool:
+    """The grid harness's board: equal rows of hex digits and nothing else."""
+    if not raw or not _HEXGRID_RE.match(raw):
+        return False
+    rows = raw.split()
+    return len({len(r) for r in rows}) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -224,8 +241,38 @@ def render_grid(grid, cell=8) -> "PILImage.Image | None":
     return img
 
 
+# An observation that IS an image (craftax pixels: the frame's path) is opened rather
+# than parsed -- parse_grid would find no grid in a path and the P-writer would be shown
+# nothing at all of the modality it is writing code for.
+_IMAGE_OBS_RE = re.compile(r"^\S+\.(png|jpg|jpeg|gif|webp)$", re.IGNORECASE)
+
+
+def image_observation_path(raw: str) -> "str | None":
+    """The frame an image observation points at, or None if this is not one."""
+    raw = (raw or "").strip()
+    if _IMAGE_OBS_RE.match(raw) and _os.path.isfile(raw):
+        return raw
+    return None
+
+
+# Frames go into a prompt as JPEG: these PNGs run to ~0.5 MB each and a windowed
+# reflective dataset carries a dozen or more, which is megabytes of base64 per request
+# for no gain -- the image is only LOOKED at (never scored, never fed to perceive()).
+PROMPT_JPEG_QUALITY = 85
+
+
 def grid_b64(raw: str, cell=8):
-    """raw observation text -> (base64 png, media_type) of the rendered grid, or None."""
+    """raw observation -> (base64 image, media_type): the frame itself for an image
+    observation, else the rendered grid. None when neither is available."""
+    path = image_observation_path(raw)
+    if path is not None:
+        try:
+            img = PILImage.open(path).convert("RGB")
+        except OSError:
+            return None
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=PROMPT_JPEG_QUALITY)
+        return base64.b64encode(buf.getvalue()).decode(), "image/jpeg"
     img = render_grid(parse_grid(raw), cell=cell)
     if img is None:
         return None
@@ -235,6 +282,12 @@ def grid_b64(raw: str, cell=8):
 
 
 def grid_pil(raw: str, cell=8):
+    path = image_observation_path(raw)
+    if path is not None:
+        try:
+            return PILImage.open(path).convert("RGB")
+        except OSError:
+            return None
     return render_grid(parse_grid(raw), cell=cell)
 
 
@@ -255,12 +308,60 @@ DEFAULT_KNOWLEDGE = (
     "row index and COL is the column index (both 0-indexed; this matches the (row, col) order the "
     "perception reports cells in)."
 )
+_AUTUMN_DEFAULT_KNOWLEDGE = DEFAULT_KNOWLEDGE
+
+
+def default_knowledge_for(env_name: "str | None", actions=None) -> str:
+    """The DEFAULT KNOWLEDGE for env_name. Craftax actions take no parameters, so its
+    whole action space is the verb list -- passed in (the run's --actions) rather than
+    restated here, where it could drift from the dataset's enum. Every other family
+    keeps the autumn sentence it has always had."""
+    if (env_name or "").startswith("craftax"):
+        if not actions:
+            raise ValueError("craftax default knowledge needs the action list (--actions)")
+        return "The available actions are: " + ", ".join(actions) + "."
+    if env_name == "hexgrid":
+        # The grid harness's own action names. A click names a cell as `click:X,Y`: X is
+        # the COLUMN and Y the ROW -- the opposite of the autumn sentence below, whose
+        # (row, col) order is exactly the wrong one to hand this family.
+        verbs = [a for a in (actions or []) if a not in ("click", "reset")]
+        listed = ", ".join(verbs + ["click:X,Y", "reset"])
+        return (f"The available actions are: {listed}. In click:X,Y, X is the column and Y "
+                "the row of the clicked cell (both 0-indexed, 0-63; row 0 is the top). Not "
+                "every action is playable in every state.")
+    return _AUTUMN_DEFAULT_KNOWLEDGE
+
+
+def set_default_knowledge(text: str) -> None:
+    """Point every predictor prompt in this module at `text`. They read the module
+    global at call time, so this is one assignment rather than a parameter threaded
+    through ~20 prompt builders. Names bound earlier by `from invdyn_core import
+    DEFAULT_KNOWLEDGE` keep the old text, and so does REFLECTION_TEMPLATES, which
+    formats it in at import."""
+    global DEFAULT_KNOWLEDGE
+    DEFAULT_KNOWLEDGE = text
+
+
+CRAFTAX_ENVS = ("craftax_ints", "craftax_pixels", "craftax_text")
 
 
 def infer_env_name(transitions) -> "str | None":
-    """'arc_agi' | 'autumn' | None, from the observation format of the logged frames."""
+    """'hexgrid' | 'arc_agi' | 'autumn' | one of CRAFTAX_ENVS | None, from the observation format of
+    the logged frames. Craftax is checked first: its integer observation is JSON grids,
+    so it also contains the "[[" the autumn check keys on. Its three encodings
+    (offline_learning/craftax_drive.py) are separate env names because the OBSERVATION
+    SCHEMA the proposer is shown differs between them as much as autumn differs from
+    ARC -- integer channels, a PNG path, and the package's own `Map:` text render."""
     for tr in list(transitions)[:8]:
         raw = tr.x_t
+        if is_hexgrid(raw):
+            return "hexgrid"
+        if raw.startswith("GRID0\n"):
+            return "craftax_ints"
+        if raw.endswith(".png"):
+            return "craftax_pixels"
+        if raw.startswith("Map:\n"):
+            return "craftax_text"
         if "<grid_" in raw:
             return "arc_agi"
         if "[[" in raw:
@@ -405,6 +506,205 @@ def build_window(code, tr, history=1):
     }, err
 
 
+# ---------------------------------------------------------------------------
+# RECURSIVE PERCEPTION (--recursive-p). P is a filter over the episode instead of a
+# function of a window: perceive(prev, observation) -> str, S_t = P(S_t-1, X_t),
+# S_-1 = "". Its output is at once the features F reads for the current state and the
+# only memory P keeps, so there is no hidden channel between P and itself that F does
+# not see. P never receives an action: S_t+1 then cannot contain a_t, and both
+# objectives run on the two-state (K == 0) path with z_t = S_t and z_t1 = S_t+1 --
+# ID asks for a_t from (S_t, S_t+1), FD predicts S_t+1 from (S_t, a_t). History reaches
+# F only through what P chose to carry, so no long window is shown to F or to the
+# reflector: its examples show S_t and S_t+1 and nothing earlier.
+#
+# A state is computed by scanning the transition's episode run (Transition.episode,
+# from load_transitions(recursive=True)) from its start, or from `burn_in` steps
+# before X_t. Every transition in a run shares one scan, cached per perception code.
+# An output over `state_cap` chars is an error, not a truncation: an uncapped state
+# grows into a log of every frame, which is the long window again.
+# ---------------------------------------------------------------------------
+@_dataclass(frozen=True)
+class Recursive:
+    state_cap: int = 3000
+    burn_in: int | None = None  # None = scan each run from its first frame
+
+
+def check_recursive(recursive, context_k, perception_history):
+    """A recursive P replaces the window; it cannot be combined with one."""
+    if recursive is None:
+        return
+    if context_k > 0:
+        raise ValueError("--recursive-p replaces the temporal window: use --context-k 0")
+    if perception_history > 1:
+        raise ValueError("--recursive-p replaces --perception-history: leave it at 1")
+    if recursive.state_cap < 1:
+        raise ValueError("--state-cap must be >= 1")
+    if recursive.burn_in is not None and recursive.burn_in < 0:
+        raise ValueError("--burn-in must be >= 0")
+
+
+def compile_perceive(code: str):
+    """(perceive, None) from P's source, or (None, error). Empty code = no P, which
+    maps every state to "" (the same as run_perceive)."""
+    if not code.strip():
+        return (lambda prev, observation: ""), None
+    try:
+        ns: dict = {}
+        exec(code, ns)
+    except Exception as e:  # noqa: BLE001
+        return None, f"{type(e).__name__}: {e}"
+    fn = ns.get("perceive")
+    if not callable(fn):
+        return None, "no callable perceive()"
+    return fn, None
+
+
+def scan_states(code: str, frames, state_cap: int):
+    """Run a recursive P over frames from S = "". Returns (states, err): states[i] is
+    S_i for every step before the first failure, and err names that step (None when
+    every frame was perceived). A crash, a non-string that cannot be a state, or an
+    output over state_cap all stop the scan -- later states depend on the broken one.
+
+    The module is executed afresh for every frame, so nothing P keeps in module globals
+    (a frame cache, a step counter) survives from one call to the next: `prev` stays
+    its only memory, as it is under ./perceive and as it was when every frame was
+    perceived by its own run_perceive."""
+    if not code.strip():
+        return [""] * len(frames), None
+    try:
+        compiled = compile(code, "<perception>", "exec")
+    except Exception as e:  # noqa: BLE001
+        return [], f"step 0: {type(e).__name__}: {e}"
+    states, prev = [], ""
+    for i, obs in enumerate(frames):
+        try:
+            ns: dict = {}
+            exec(compiled, ns)
+            fn = ns.get("perceive")
+            if not callable(fn):
+                return states, f"step {i}: no callable perceive()"
+            out = fn(prev, obs)
+        except Exception as e:  # noqa: BLE001
+            return states, f"step {i}: {type(e).__name__}: {e}"
+        out = out if isinstance(out, str) else str(out)
+        if len(out) > state_cap:
+            return states, (f"step {i}: output is {len(out)} chars, over the state cap of "
+                            f"{state_cap} -- carry a summary forward, not every frame")
+        states.append(out)
+        prev = out
+    return states, None
+
+
+_SCAN_CACHE: "dict" = {}
+_SCAN_ORDER: list = []
+_SCAN_LOCK = threading.Lock()
+_SCAN_MAX = 512  # episode scans kept (per code x run x start)
+
+
+def _scan_start(tr, spec) -> int:
+    return 0 if spec.burn_in is None else max(0, tr.pos - spec.burn_in)
+
+
+def episode_scan(code: str, tr, spec):
+    """(states, err, start) for tr's episode run, scanned from `start`; cached, since
+    every transition of a run (and every re-evaluation of the same P) shares it."""
+    if tr.episode is None:
+        raise ValueError("--recursive-p needs transitions loaded with recursive=True "
+                         "(this one carries no episode run)")
+    start = _scan_start(tr, spec)
+    key = (hashlib.md5(code.encode("utf-8")).hexdigest(), tr.episode.key, start,
+           spec.state_cap)
+    with _SCAN_LOCK:
+        hit = _SCAN_CACHE.get(key)
+    if hit is not None:
+        return hit[0], hit[1], start
+    # a run is only scanned as far as needed when burn-in bounds it
+    end = len(tr.episode.frames) if spec.burn_in is None else tr.pos + 2
+    states, err = scan_states(code, tr.episode.frames[start:end], spec.state_cap)
+    with _SCAN_LOCK:
+        if key not in _SCAN_CACHE:
+            _SCAN_CACHE[key] = (states, err)
+            _SCAN_ORDER.append(key)
+            while len(_SCAN_ORDER) > _SCAN_MAX:
+                _SCAN_CACHE.pop(_SCAN_ORDER.pop(0), None)
+    return states, err, start
+
+
+def recursive_pair(code: str, tr, spec):
+    """(S_t, S_t+1, err) for a transition: what the two-state path shows F. err is
+    set when the scan broke at or before X_t+1 (a failure later in the run does not
+    touch this transition, since S_t+1 depends only on the frames up to X_t+1)."""
+    states, err, start = episode_scan(code, tr, spec)
+    i = tr.pos - start
+    if len(states) > i + 1:
+        return states[i], states[i + 1], None
+    z_t = states[i] if len(states) > i else ""
+    return z_t, "", (f"perceive(prev, observation) failed at {err} of this episode run "
+                     f"(X_t is step {tr.pos}; later states depend on it)")
+
+
+def render_recursive_option(code: str, s_t: str, option: str, state_cap: int):
+    """P(S_t, option): a contrastive option rendered as the state P would reach if
+    `option` were the next frame -- from the same S_t as the truth, so the true next
+    state is not the only option that carries this episode's memory. X_t+1 is never
+    an input."""
+    fn, err = compile_perceive(code)
+    if fn is None:
+        return "", err
+    try:
+        out = fn(s_t, option)
+    except Exception as e:  # noqa: BLE001
+        return "", f"{type(e).__name__}: {e}"
+    out = out if isinstance(out, str) else str(out)
+    if len(out) > state_cap:
+        return "", f"output is {len(out)} chars, over the state cap of {state_cap}"
+    return out, None
+
+
+_MEMORYLESS_WRAPPER = '''
+
+# --- recursive contract, added when this module was loaded as a seed: it was written
+# for perceive(observation_history), so it ignores `prev` and carries no memory yet.
+_perceive_frame = perceive
+
+
+def perceive(prev: str, observation: str) -> str:
+    return _perceive_frame([observation])
+'''
+
+
+def wrap_memoryless_seed(code: str) -> str:
+    """A seed written to the frame contract (one positional parameter), adapted to
+    perceive(prev, observation) by a visible wrapper that ignores prev: the search
+    then starts from the single-frame P, so any gain is memory being learned. Code
+    already taking (prev, observation), empty code and code that fails to load pass
+    through unchanged (the latter surfaces as a perception error when scored)."""
+    import inspect
+
+    fn, err = compile_perceive(code)
+    if not code.strip() or fn is None:
+        return code
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return code
+    positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY,
+                                                   p.POSITIONAL_OR_KEYWORD)]
+    if len(positional) >= 2 or any(p.kind == p.VAR_POSITIONAL for p in params):
+        return code
+    return code.rstrip("\n") + "\n" + _MEMORYLESS_WRAPPER
+
+
+def carried_fraction(s_t: str, s_t1: str) -> float:
+    """Share of S_t+1's tokens copied unchanged from S_t -- how much of the next state
+    is carried memory rather than new observation. Logged, not scored."""
+    a, b = re.findall(r"\S+", s_t or ""), re.findall(r"\S+", s_t1 or "")
+    if not b:
+        return 0.0
+    same = sum(bl.size for bl in difflib.SequenceMatcher(a=a, b=b).get_matching_blocks())
+    return same / len(b)
+
+
 def _tlabel(i: int) -> str:
     """Step label relative to the center: 0 -> 't', -2 -> 't-2', 1 -> 't+1'."""
     return "t" if i == 0 else (f"t{i}" if i < 0 else f"t+{i}")
@@ -455,6 +755,18 @@ def _window_frames(win):
     return frames
 
 
+def _window_frames_near(win, k=None):
+    """_window_frames, optionally trimmed to the k states either side of the centre pair
+    (k=0 -> X_t and X_t+1 alone). One image per window state is fine for a rendered 64x64
+    grid, but a K=9 window is 20 states and a real frame each, per shown mistake, blows
+    past any per-request image limit."""
+    frames = _window_frames(win)
+    if k is None:
+        return frames
+    c = len(win.get("prev_raw", []))
+    return frames[max(0, c - k):c + 2 + k]
+
+
 def _window_frames_forward(win):
     """Ordered [(label, raw_obs)] for the forward history t-K .. t (ends at CURRENT), matching
     _forward_transcript -- no next/future states are revealed."""
@@ -486,6 +798,35 @@ def _state_diff(pred: str, true: str) -> str:
         elif tag == "insert":
             out.append(f"[only-in-true '{' '.join(ttok[j1:j2])}']")
     return " ".join(out)
+
+
+_CFD_DIFF_CAP = 1500  # chars of candidate-vs-truth diff per reflective example
+
+
+def _line_diff(true: str, other: str, cap: int = _CFD_DIFF_CAP) -> str:
+    """Only what differs between two feature strings ('-' TRUE, '+' OTHER), capped.
+    Line-level for multi-line layouts, token-level for one-line ones."""
+    a, b = (true or "").strip(), (other or "").strip()
+    if a == b:
+        return "(identical)"
+    al, bl = a.splitlines(), b.splitlines()
+    if len(al) > 3 or len(bl) > 3:
+        body = "\n".join(ln for ln in difflib.unified_diff(al, bl, lineterm="", n=0)
+                         if not ln.startswith(("---", "+++", "@@")))
+    else:
+        at, bt = a.split(), b.split()
+        lines = []
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=at, b=bt).get_opcodes():
+            if tag == "equal":
+                continue
+            if i2 > i1:
+                lines.append("- " + " ".join(at[i1:i2]))
+            if j2 > j1:
+                lines.append("+ " + " ".join(bt[j1:j2]))
+        body = "\n".join(lines)
+    if len(body) > cap:
+        body = body[:cap] + f"\n... [{len(body) - cap} more characters of diff]"
+    return body
 
 
 def _forward_section(t, *, win) -> str:
@@ -1301,6 +1642,7 @@ class InvDynAdapter:
         action_pool,
         concurrency=16,
         image_mode=False,
+        image_window=None,
         cell=8,
         fd_scorer="none",
         fd_weight=0.0,
@@ -1329,6 +1671,7 @@ class InvDynAdapter:
         analysis_memo=True,
         image_cls=None,
         perception_history=1,
+        recursive=None,
     ):
         self.cfg = cfg
         # Mistake-analysis calls belong to the reflection stack (they write the
@@ -1393,6 +1736,14 @@ class InvDynAdapter:
         # most observations one perceive() call gets (see PERCEPTION HISTORY)
         check_perception_history(perception_history, context_k)
         self.perception_history = perception_history
+        # --recursive-p: a Recursive spec (None = frame perception); see RECURSIVE
+        # PERCEPTION. Exact FD is refused: S_t+1 is mostly S_t carried forward, so an
+        # exact match on it pays for copying memory.
+        check_recursive(recursive, context_k, perception_history)
+        if recursive is not None and fd_scorer == "exact":
+            raise ValueError("--recursive-p with --fd-scorer exact scores carried memory "
+                             "as a correct prediction; use textdiff, judge or none")
+        self.recursive = recursive
         # sidecar: per-(candidate, transition) prediction detail for the viewer.
         # Keyed by content hashes so build_optim_viz.py can join without indices.
         self.pred_log_path = pred_log_path
@@ -1405,6 +1756,9 @@ class InvDynAdapter:
         self.image_mode = (
             image_mode  # show rendered IMAGE (not raw text) to the P-writer
         )
+        # None = one image per window state (the historical behaviour); k = only the
+        # centre pair and k states either side (see _window_frames_near)
+        self.image_window = image_window
         self.cell = cell
         self.fd_scorer = fd_scorer  # "none" | "textdiff" | "judge"
         self.fd_weight = 0.0 if fd_scorer == "none" else fd_weight
@@ -1425,7 +1779,6 @@ class InvDynAdapter:
         # Heading for the reflective record's evidence block. render_reflection_prompt
         # turns record keys into `## <key>` markdown headings, so this key is literally
         # what names the task the proposer believes it is solving.
-        self._evidence_key = "Transition" if no_id else "Inverse Dynamics"
         self.fd_reflect = fd_reflect  # also feed forward failures to the proposer
         self.analyze_mistakes = analyze_mistakes  # LLM diagnosis -> proposer feedback
         # "combined" (default): one diagnosis call per component for ALL its shown mistakes
@@ -1484,6 +1837,8 @@ class InvDynAdapter:
             if self.context_k > 0:
                 win, perc_err = build_window(code, tr, self.perception_history)
                 z_t, z_t1 = win["z_t"], win["z_t1"]
+            elif self.recursive is not None:
+                z_t, z_t1, perc_err = recursive_pair(code, tr, self.recursive)
             else:
                 z_t, err_t = run_perceive(code, tr.x_t)
                 z_t1, err_t1 = run_perceive(code, tr.x_t1)
@@ -1606,11 +1961,19 @@ class InvDynAdapter:
                 if not self.cfd_raw_targets:
                     rendered = []
                     for o in inst["cfd_options"]:
-                        hist = tuple(option_history(tr, o, self.perception_history))
-                        key = (cand_hash, hist)
+                        if self.recursive is not None:
+                            # P(S_t, option): every option carries the same memory
+                            key = (cand_hash, "recursive", z_t, o)
+                        else:
+                            hist = tuple(option_history(tr, o, self.perception_history))
+                            key = (cand_hash, hist)
                         r = self._popt_cache.get(key)
                         if r is None:
-                            z, e = run_perceive(code, hist)
+                            if self.recursive is not None:
+                                z, e = render_recursive_option(
+                                    code, z_t, o, self.recursive.state_cap)
+                            else:
+                                z, e = run_perceive(code, hist)
                             r = "(perception error)" if e else (z.strip() or "(empty)")
                             self._popt_cache[key] = r
                         rendered.append(r)
@@ -1665,6 +2028,7 @@ class InvDynAdapter:
             cfd_score = None
             cfd_ambiguous = False
             cfd_tied_decoy = None
+            cfd_true_idx = None
             if self.contrastive_fd and inst.get("cfd_options"):
                 cfd_score = 0.0
                 opts = inst["cfd_options"]
@@ -1675,16 +2039,16 @@ class InvDynAdapter:
                     and (opts[cfd_pred - 1] or "").strip() == truth_key
                 ):
                     cfd_score = 1.0
+                ti = next(
+                    (i for i, o in enumerate(opts) if (o or "").strip() == truth_key),
+                    None,
+                )
+                cfd_true_idx = None if ti is None else ti + 1  # 1-based, like cfd_pred
                 if cfd_rendered is not None:
                     # P rendered the TRUE option identically to a decoy: the
-                    # question was unanswerable from the features -- P's fault.
-                    # Keep the (first) tied decoy's RAW frame so the proposer can
-                    # be shown exactly which two frames P failed to tell apart.
-                    ti = next(
-                        (i for i, o in enumerate(opts)
-                         if (o or "").strip() == truth_key),
-                        None,
-                    )
+                    # question was unanswerable from the features. Keep the (first)
+                    # tied decoy's RAW frame so the proposer can be shown exactly
+                    # which two frames P failed to tell apart.
                     if ti is not None:
                         tied_j = next(
                             (i for i, r in enumerate(cfd_rendered)
@@ -1745,6 +2109,8 @@ class InvDynAdapter:
                 "fwd_prompt": fwd_prompt,  # exact prompt F saw (forward)
                 "fwd_raw": fwd_raw,  # raw forward response (incl. text outside <next_state>)
             }
+            if self.recursive is not None:
+                traj["carried"] = carried_fraction(z_t, z_t1)
             if idm is not None:  # set mode: pred is a list; keep the raw metrics too
                 traj.update(
                     id_hit=idm["hit"], id_set_size=idm["set_size"],
@@ -1759,7 +2125,8 @@ class InvDynAdapter:
                 traj.update(
                     cfd_score=cfd_score, cfd_pred=cfd_pred,
                     cfd_prompt=cfd_prompt, cfd_response=cfd_raw,
-                    cfd_ambiguous=cfd_ambiguous,
+                    cfd_ambiguous=cfd_ambiguous, cfd_true_idx=cfd_true_idx,
+                    cfd_rendered=cfd_rendered,
                 )
                 if cfd_tied_decoy is not None:
                     traj["cfd_tied_decoy"] = cfd_tied_decoy
@@ -1771,9 +2138,13 @@ class InvDynAdapter:
             tr = inst["tr"]
             # transition identity + the baked choices (the inverse prompt depends on
             # them) + the baked contrastive options (the contrastive prompt does too).
+            # Under a recursive P the same frames recur with a different past, and
+            # the states (so the prompts) differ: the run position is identity too.
+            where = (f"{tr.episode.key}@{tr.pos}"
+                     if self.recursive is not None and tr.episode is not None else "")
             return self._content_hash(
                 tr.x_t, tr.x_t1, tr.action, "||".join(inst.get("choices", [])),
-                "||".join(inst.get("cfd_options") or []),
+                "||".join(inst.get("cfd_options") or []), where,
             )
 
         async def run_all():
@@ -1797,6 +2168,11 @@ class InvDynAdapter:
                 )
             return results, len(todo)
 
+        if self.recursive is not None:
+            # Scan every episode run up front: a scan is local CPU work that would
+            # otherwise run inside one() and stall the F calls already in flight.
+            for inst in batch:
+                episode_scan(code, inst["tr"], self.recursive)
         results, n_fresh = run_async(run_all())
         # these two run on the CALLER's thread (several at once under --propose-batch),
         # unlike the in-coroutine cost counters, which the single LLM loop serializes.
@@ -1838,7 +2214,19 @@ class InvDynAdapter:
         if key in self._gate_cache:
             return self._gate_cache[key]
         fired, const_z = False, ""
-        if len(set(self.gate_train_x)) > 1:
+        if self.recursive is not None:
+            # gate_train_x holds the train transitions; their states are S_t, S_t+1
+            frames = {x for tr in self.gate_train_x for x in (tr.x_t, tr.x_t1)}
+            if len(frames) > 1:
+                outs = set()
+                for tr in self.gate_train_x:
+                    z_t, z_t1, _err = recursive_pair(code, tr, self.recursive)
+                    outs.update((z_t, z_t1))
+                    if len(outs) > 1:
+                        break
+                if len(outs) == 1:
+                    fired, const_z = True, next(iter(outs))
+        elif len(set(self.gate_train_x)) > 1:
             outs = set()
             for x in self.gate_train_x:
                 z, _err = run_perceive(code, x)  # a crash yields "" -- still an output
@@ -1920,6 +2308,8 @@ class InvDynAdapter:
                 }
                 if gate_zeroed:  # constant-P gate zeroed the composite; components above are the raw values
                     rec["gate_zeroed"] = True
+                if "carried" in t:  # recursive P: share of S_t+1 copied from S_t
+                    rec["carried"] = t["carried"]
                 if self.id_set_loss and "id_hit" in t:
                     rec["id_hit"] = t["id_hit"]
                     rec["id_set_size"] = t["id_set_size"]
@@ -1934,6 +2324,7 @@ class InvDynAdapter:
                     rec["cfd_score"] = t["cfd_score"]
                     rec["cfd_pred"] = t.get("cfd_pred")
                     rec["cfd_ambiguous"] = t.get("cfd_ambiguous", False)
+                    rec["cfd_true_idx"] = t.get("cfd_true_idx")
                     if t.get("cfd_tied_decoy"):
                         rec["cfd_tied_decoy"] = t["cfd_tied_decoy"]
                     if t.get("cfd_prompt"):
@@ -2075,6 +2466,9 @@ class InvDynAdapter:
 
     # ---- backward pass: build the reflective dataset (RC1 signal) ----------
     def make_reflective_dataset(self, candidate, eval_batch, components_to_update):
+        """The examples the proposer reads: for each shown failure the transition, what F
+        was asked and answered, and the outcome -- facts only. No record says how to fix
+        a miss (see the note above REFLECTION_TEMPLATES)."""
         trajs = eval_batch.trajectories or []
         scores = eval_batch.scores
         failures = [(t, s) for t, s in zip(trajs, scores) if s < 1.0]
@@ -2087,7 +2481,7 @@ class InvDynAdapter:
             candidate.get("world_knowledge", "") if isinstance(candidate, dict) else ""
         )
 
-        # Optional: diagnose each shown mistake with an LLM into proposer-ready feedback.
+        # Optional (offline --analyze-mistakes): an LLM diagnosis of each shown mistake.
         analyses = (
             self._analyze_failures(
                 beliefs, failures[: self.reflect_max_failures], components_to_update
@@ -2099,509 +2493,171 @@ class InvDynAdapter:
         gate_fired, gate_z = self._constant_p_gate(
             candidate.get("perception", "") if isinstance(candidate, dict) else ""
         )
-
+        # Under a recursive P the two states shown are S_t and S_t+1; nothing earlier is.
+        rec_keys = (
+            ("S_t = perceive(S_t-1, X_t)", "S_t+1 = perceive(S_t, X_t+1)")
+            if self.recursive is not None
+            else ("perceive(state_1)", "perceive(state_2)")
+        )
         dataset: dict = {}
         for comp in components_to_update:
             records = []
             if gate_fired:
-                # Shown FIRST so the proposer reads the real reason every score below
-                # is 0 before any per-transition detail.
-                n_obs = len(self.gate_train_x)
-                if comp == "perception":
-                    # why a constant P earns no credit differs by objective: under the
-                    # full composite it makes FD trivially exact AND leaves ID to the
-                    # visible action history; under --no-id there is no ID term, and the
-                    # honest statement is that every contrastive option renders alike.
-                    why = (
-                        "A constant output renders every candidate next observation "
-                        "identically, so the contrastive check cannot be answered from "
-                        "the features at all and none of the credit is real."
-                        if self.no_id else
-                        "A constant output makes the forward prediction trivially exact "
-                        "and leaves the action guessable only from the visible action "
-                        "history, so none of the credit is real."
-                    )
-                    gate_fb = (
-                        "Score was zeroed: perception output was constant over the "
-                        f"batch. perceive() returned the identical output {gate_z!r} "
-                        f"for all {n_obs} training observations even though the "
-                        f"observations themselves differ. {why} The composite score "
-                        "stays 0 while the output is constant."
-                    )
-                else:  # world_knowledge
-                    gate_fb = (
-                        "Score was zeroed: perception output was constant over the "
-                        f"batch (perceive() returned {gate_z!r} for all {n_obs} "
-                        "training observations, which differ). No world-knowledge "
-                        "edit can lift the score while perception is collapsed -- the "
-                        "fix belongs in the perception component."
-                    )
-                records.append(
-                    {
-                        self._evidence_key: "(all scores zeroed by the constant-output gate)",
-                        "Forward Prediction": "(all scores zeroed by the constant-output gate)",
-                        "Feedback": gate_fb,
-                    }
-                )
+                n_obs = len(self.gate_train_x) * (2 if self.recursive is not None else 1)
+                records.append({
+                    "Outcome": (
+                        "Every score in this batch is 0: perceive() returned the same "
+                        f"output {gate_z!r} for all {n_obs} training observations, which "
+                        "differ from one another. Scores are set to 0 whenever the "
+                        "output is constant."
+                    ),
+                })
             for ti, (t, _) in enumerate(failures[: self.reflect_max_failures]):
                 tr = t["tr"]
+                win = (
+                    t["win"]
+                    if (t.get("win") and (t["win"]["prev"] or t["win"]["nxt"]))
+                    else None
+                )
+                transition: dict = {}
                 if comp == "perception":
-                    # Feedback is split into two clearly-separated sections: an INVERSE
-                    # DYNAMICS section (is the action recoverable from P's features?) and a
-                    # FORWARD PREDICTION section (are the features Markov-sufficient to
-                    # predict the next state?). A perceive() crash is reported up front since
-                    # it is orthogonal to both.
-                    win = (
-                        t["win"]
-                        if (t.get("win") and (t["win"]["prev"] or t["win"]["nxt"]))
-                        else None
-                    )
-
-                    # ---- INVERSE DYNAMICS section: is the action recoverable from P's
-                    # features? The predicted AND the true action are surfaced together as
-                    # explicit fields below; here we collect the supporting notes.
-                    # Under --no-id this section is renamed TRANSITION and carries only the
-                    # shared evidence (raw states, P's features, the true action): F's
-                    # decoder reasoning, its prediction and every INVERSE note below are
-                    # inverse-dynamics signal and are withheld.
-                    inv = [] if self.no_id else [
-                        f"F (which sees ONLY P's text output, not the frames) reasoned when "
-                        f"coming up with the predicted action: {_clip_reasoning(t['reasoning'])}"
-                    ]
-                    if not self.no_id and t.get("id_score", 1.0) < 1.0:
-                        if self.id_set_loss and t.get("id_hit"):
-                            m = t.get("id_set_size", 0)
-                            inv.insert(
-                                0,
-                                f"=> INVERSE HEDGE: the TRUE action WAS in the predicted "
-                                f"set, but the predictor hedged over {m} candidates "
-                                f"(credit 1/{m}). The features were not sharp enough to "
-                                f"single it out -- surface the discriminating detail so a "
-                                f"singleton prediction becomes defensible.",
-                            )
-                        elif self.id_set_loss:
-                            inv.insert(
-                                0,
-                                "=> INVERSE MISS: the TRUE action was NOT in the predicted "
-                                "set -- none of the listed candidates matched. Surface "
-                                "whatever distinguishes the two states so the true action "
-                                "becomes at least a candidate.",
-                            )
-                        else:
-                            inv.insert(
-                                0,
-                                "=> INVERSE MISS: the TRUE action was NOT recoverable from the "
-                                "features below.",
-                            )
-                    if t["z_t"] == t["z_t1"]:
-                        inv.append(
-                            "P produced IDENTICAL output for both states. If the state changed "
-                            "between them, the abstraction is not moving when the world moves -- "
-                            "surface whatever distinguishes consecutive states."
-                            if self.no_id else
-                            "P produced IDENTICAL output for both states, so the action could not "
-                            "be recovered from the features. If the state changed between them, the "
-                            "abstraction is not moving when the world moves -- surface whatever "
-                            "distinguishes consecutive states."
-                        )
-                    # When windowed: show the feature trajectory so the P-writer can see
-                    # whether the features carry enough state to make the action recoverable
-                    # ACROSS several steps (e.g. a selected/active object persists in time).
-                    # Under --no-id a_t is shown rather than masked (nothing is being asked
-                    # to identify it).
-                    if win is not None:
-                        inv.append(
-                            "FEATURE TRAJECTORY (your perceive() output over consecutive "
-                            "states, with the action between each pair):\n"
-                            + _inverse_transcript(win, reveal_action=tr.action)
-                            if self.no_id else
-                            "FEATURE TRAJECTORY (your perceive() output over consecutive "
-                            "states; the action between each pair is shown, a_t masked):\n"
-                            + _inverse_transcript(win)
-                        )
-                    if (comp, ti, "inv") in analyses:
-                        inv.append(
-                            "ANALYSIS (inverse-dynamics mistake):\n"
-                            + analyses[(comp, ti, "inv")]
-                        )
-
-                    # Assemble the INVERSE DYNAMICS section: raw-state reference, the
-                    # features P produced for each state, and the predicted/TRUE action pair.
-                    inverse_dynamics: dict = {}
-                    if (
-                        self.image_mode
-                    ):  # show the rendered IMAGE instead of raw-grid text
+                    if self.image_mode:
                         # ONLY THE FIRST ~400 chars, as an orientation hint. The real
-                        # observation perceive() gets at runtime is the FULL grid (see
-                        # OBSERVATION SCHEMA above); do not assume this prefix is complete.
-                        inverse_dynamics[
+                        # observation perceive() gets at runtime is the FULL grid.
+                        transition[
                             "observation_prefix_HINT_ONLY (first ~400 chars of STATE[t]; the FULL "
                             "observation perceive() receives at runtime is much longer -- see the "
                             "OBSERVATION SCHEMA -- do NOT treat this prefix as the whole input)"
                         ] = _prefix_hint(tr.x_t, 400)
-                        if win is not None:
-                            # windowed: one labeled image per state in the K-step window so the
-                            # P-writer can line each picture up with the feature transcript above.
-                            for lbl, raw in _window_frames(win):
-                                b = grid_b64(raw, self.cell)
-                                if b:
-                                    inverse_dynamics[f"image_STATE[{lbl}]"] = self.image_cls(
-                                        base64_data=b[0], media_type=b[1]
-                                    )
-                        else:
-                            b1, b2 = (
-                                grid_b64(tr.x_t, self.cell),
-                                grid_b64(tr.x_t1, self.cell),
-                            )
-                            if b1:
-                                inverse_dynamics["image_state_1"] = self.image_cls(
-                                    base64_data=b1[0], media_type=b1[1]
-                                )
-                            if b2:
-                                inverse_dynamics["image_state_2"] = self.image_cls(
-                                    base64_data=b2[0], media_type=b2[1]
-                                )
-                    else:
+                    elif self.reflect_raw_prefix:
                         n_pfx = self.reflect_raw_prefix
                         for lbl, raw in (("1", tr.x_t), ("2", tr.x_t1)):
-                            if n_pfx:
-                                inverse_dynamics[
-                                    f"raw_state_{lbl} (PREFIX ONLY, first {n_pfx} chars; "
-                                    "full observation is longer at runtime)"
-                                ] = _prefix_hint(raw, n_pfx)
-                    inverse_dynamics["perceive(state_1)"] = t["z_t"] or "(empty)"
-                    inverse_dynamics["perceive(state_2)"] = t["z_t1"] or "(empty)"
-                    if not self.no_id:  # F's prediction IS the inverse-dynamics signal
-                        pred_key = (
-                            "predicted action set" if self.id_set_loss else "predicted action"
-                        )
-                        inverse_dynamics[pred_key] = repr(t["pred"])
-                    inverse_dynamics["TRUE action"] = repr(tr.action)
-                    if inv:
-                        inverse_dynamics["notes"] = "\n".join(inv)
-
-                    # ---- FORWARD PREDICTION section: are the features Markov-sufficient to
-                    # predict the next state from P(X_t)+action? ----
-                    show_forward = (
-                        self.fd_reflect
-                        and t.get("z_hat")
-                        and t.get("fd_score", 1.0) < 0.999
-                    )
-                    if show_forward:
-                        forward_prediction = _forward_section(t, win=win)
-                        if (comp, ti, "fwd") in analyses:
-                            forward_prediction += (
-                                "\n\nANALYSIS (forward-prediction mistake):\n"
-                                + analyses[(comp, ti, "fwd")]
-                            )
-                    elif t.get("cfd_score") == 0.0 and not t.get("perc_err"):
-                        forward_prediction = (
-                            "(contrastive forward check FAILED on this transition: the TRUE "
-                            "next observation was not identifiable from the features + action "
-                            "among decoy frames -- see the CONTRASTIVE note under Feedback.)"
-                        )
-                    else:
-                        forward_prediction = (
-                            "(no forward error shown for this transition.)"
-                        )
-
-                    # ---- FEEDBACK section: actionable guidance only ----
-                    fb = []
-                    if t["perc_err"]:
-                        fb.append(
-                            f"PERCEPTION CRASHED: {t['perc_err']} -> fix so perceive() never raises."
-                        )
-                    if not self.no_id and t.get("id_score", 1.0) < 1.0:
-                        if self.id_set_loss and t.get("id_hit"):
-                            fb.append(
-                                f"INVERSE: the predictor could only narrow the action down to "
-                                f"{t.get('id_set_size', 0)} candidates -- make the features "
-                                f"discriminate among {t['pred']!r} so exactly one survives."
-                            )
-                        else:
-                            fb.append(
-                                "INVERSE: the TRUE action was not recoverable from the features -- "
-                                "surface whatever distinguishes the two states so the action becomes "
-                                "identifiable."
-                            )
-                    if show_forward:
-                        fb.append(
-                            "FORWARD: the predicted next state diverged from the TRUE next state "
-                            "(see the diff). Make perceive()'s features capture enough state that "
-                            "the NEXT features are predictable from the current ones plus the action."
-                        )
-                    if t.get("cfd_score") == 0.0 and not t.get("perc_err"):
-                        if t.get("cfd_ambiguous"):
-                            fb.append(
-                                "CONTRASTIVE: perceive() rendered the TRUE next observation "
-                                "IDENTICALLY to a decoy frame from another moment of play, so "
-                                "the true next state was unidentifiable from the features no "
-                                "matter how good the dynamics reasoning. The features destroy "
-                                "the information that distinguishes these two frames -- the "
-                                "decoy's COMPLETE raw observation is shown in this example's "
-                                "'Contrastive decoy' section: compare it against raw_state_2, "
-                                "find what differs, and surface that in the features."
-                            )
-                        else:
-                            fb.append(
-                                "CONTRASTIVE: given the feature history and the action, the TRUE next "
-                                "observation could not be picked out among decoy candidates from other "
-                                "moments of play. The features are not grounded enough in the actual "
-                                "grid content (which objects/colors are where) to pin down the real "
-                                "next state -- preserve the state details that distinguish this moment "
-                                "from others, do not abstract them away."
-                            )
-                    if not fb:
-                        fb.append(
-                            "This transition scored imperfectly; make the features cleaner so the "
-                            "next state is predictable and distinguishable from near-miss frames."
-                            if self.no_id else
-                            "This transition scored imperfectly; make the features cleaner so the "
-                            "action is recoverable and the next state is predictable."
-                        )
-
-                    record = {
-                        self._evidence_key: inverse_dynamics,
-                        "Forward Prediction": forward_prediction,
-                    }
-                    if t.get("cfd_ambiguous") and t.get("cfd_tied_decoy"):
-                        # The COMPLETE raw frame P confused with the true next state
-                        # (raw_state_2 above is the truth) -- proposer-prompt-only
-                        # evidence; F and the scorer never see this.
-                        record[
-                            "Contrastive decoy (COMPLETE raw observation; perceive() "
-                            "rendered it IDENTICALLY to the TRUE next state)"
-                        ] = t["cfd_tied_decoy"]
-                    record["Feedback"] = "\n".join(fb)
-                    records.append(record)
-                else:  # world_knowledge: distill the general convention from labels
-                    # Each example carries two clearly-separated sections: an INVERSE
-                    # DYNAMICS section (recover the masked action) and a FORWARD
-                    # PREDICTION section (predict the next state; show the diff).
-                    win = (
-                        t["win"]
-                        if (t.get("win") and (t["win"]["prev"] or t["win"]["nxt"]))
-                        else None
-                    )
-
-                    # ---- INVERSE DYNAMICS section ---- (TRANSITION under --no-id, where
-                    # a_t is revealed rather than masked and no ID outcome is shown)
+                            transition[
+                                f"raw_state_{lbl} (PREFIX ONLY, first {n_pfx} chars; "
+                                "full observation is longer at runtime)"
+                            ] = _prefix_hint(raw, n_pfx)
+                    transition[rec_keys[0]] = t["z_t"] or "(empty)"
+                    transition[rec_keys[1]] = t["z_t1"] or "(empty)"
                     if win is not None:
-                        # The window already contains STATE[t]/STATE[t+1], so no separate pair.
-                        inverse_section = _inverse_transcript(
+                        # a_t is masked when F was asked to identify it
+                        transition["P's output over consecutive states"] = (
+                            _inverse_transcript(win, reveal_action=tr.action)
+                            if self.no_id else _inverse_transcript(win)
+                        )
+                else:  # world_knowledge: features only, never the raw observation text
+                    if win is not None:
+                        transition["transition"] = _inverse_transcript(
                             win, reveal_action=tr.action if self.no_id else None)
                     else:
-                        inverse_section = (
-                            f"features_state_1 (CURRENT):\n{t['z_t'] or '(empty)'}\n\n"
-                            f"features_state_2 (NEXT):\n{t['z_t1'] or '(empty)'}"
-                        )
-                    inv_fb = []
-                    # INVERSE signal: only when the action was actually mis-identified --
-                    # otherwise the "chose X but TRUE was X" line is noise (the example may
-                    # be here purely on a FORWARD miss). Withheld entirely under --no-id.
-                    if not self.no_id and t.get("id_score", 1.0) < 1.0:
-                        if self.id_set_loss and t.get("id_hit"):
-                            inv_line = (
-                                f"INVERSE: the predictor hedged over {t['pred']!r}; the TRUE "
-                                f"action {tr.action!r} was among them but credit is divided by "
-                                f"the set size. Add or refine the world-knowledge rule that "
-                                f"disambiguates these candidates in this situation."
-                            )
-                        elif self.id_set_loss:
-                            inv_line = (
-                                f"INVERSE: the predictor's candidate set {t['pred']!r} did NOT "
-                                f"contain the TRUE action {tr.action!r}."
-                            )
-                        else:
-                            inv_line = (
-                                f"INVERSE: the predictor chose {t['pred']!r} but the TRUE action "
-                                f"was {tr.action!r}."
-                            )
-                        inv_fb += [
-                            inv_line,
-                            f"F (which sees ONLY P's text features and this world knowledge, "
-                            f"not the frames) reasoned: \n\n{_clip_reasoning(t['reasoning'])}",
-                        ]
-                    if (comp, ti, "inv") in analyses:
-                        inv_fb.append(
-                            "ANALYSIS (inverse-dynamics mistake):\n"
-                            + analyses[(comp, ti, "inv")]
-                        )
+                        transition[rec_keys[0]] = t["z_t"] or "(empty)"
+                        transition[rec_keys[1]] = t["z_t1"] or "(empty)"
+                transition["action taken"] = repr(tr.action)
+                if t["z_t"] == t["z_t1"]:
+                    transition["note"] = "P's output is identical for the two states."
+                if self.image_mode:
+                    self._attach_images(transition, tr, win)
 
-                    if self.no_id:
-                        inverse_dynamics = {
-                            "action taken (a_t)": repr(tr.action),
-                            "transition (a_t shown in place)": inverse_section,
-                        }
-                    else:
-                        inverse_dynamics = {
-                            (
-                                "predicted action set" if self.id_set_loss else "predicted action"
-                            ): repr(t["pred"]),
-                            "TRUE action": repr(tr.action),
-                            "transition (a_t masked as '??? (IDENTIFY THIS)'; TRUE a_t given above)": inverse_section,
-                        }
-                    # In --image-mode, ADD a rendered image of each state ALONGSIDE the
-                    # feature transcript above (the raw observation TEXT is still never shown
-                    # to the belief writer -- images are purely additive). Labels line up with
-                    # the STATE[...] / state_1/2 references in the transition section.
-                    if self.image_mode:
-                        if win is not None:
-                            for lbl, raw in _window_frames(win):
-                                b = grid_b64(raw, self.cell)
-                                if b:
-                                    inverse_dynamics[f"image_STATE[{lbl}]"] = self.image_cls(
-                                        base64_data=b[0], media_type=b[1]
-                                    )
-                        else:
-                            b1, b2 = (
-                                grid_b64(tr.x_t, self.cell),
-                                grid_b64(tr.x_t1, self.cell),
-                            )
-                            if b1:
-                                inverse_dynamics["image_state_1"] = self.image_cls(
-                                    base64_data=b1[0], media_type=b1[1]
-                                )
-                            if b2:
-                                inverse_dynamics["image_state_2"] = self.image_cls(
-                                    base64_data=b2[0], media_type=b2[1]
-                                )
-                        inverse_dynamics["image_note"] = (
-                            "A rendered IMAGE of each state above is ATTACHED, labeled to match "
-                            "the STATE[...] (or state_1/state_2) references in the transition. "
-                            "Use the images to sanity-check what P's features describe; the raw "
-                            "observation text itself is deliberately not shown."
-                        )
-
-                    # ---- FORWARD PREDICTION section ----
-                    fwd_fb = []
-                    show_forward = (
-                        self.fd_reflect
-                        and t.get("z_hat")
-                        and t.get("fd_score", 1.0) < 0.999
+                record = {"Transition": transition}
+                if not self.no_id and t.get("id_score", 1.0) < 1.0:
+                    record["Action identification"] = (
+                        f"F's reasoning:\n{_clip_reasoning(t['reasoning'])}"
                     )
-                    if show_forward:
-                        forward_prediction = _forward_section(t, win=win)
-                        if (comp, ti, "fwd") in analyses:
-                            fwd_fb.append(
-                                "ANALYSIS (forward-prediction mistake):\n"
-                                + analyses[(comp, ti, "fwd")]
-                            )
-                        fwd_fb.append(
-                            "FORWARD: the predicted next state diverged from the TRUE next state "
-                            "(see the diff). Refine the world knowledge so its dynamics rules "
-                            "predict the NEXT features from the current ones plus the action."
-                        )
-                    elif t.get("cfd_score") == 0.0 and not t.get("perc_err"):
-                        forward_prediction = (
-                            "(contrastive forward check FAILED on this transition: the TRUE "
-                            "next observation was not identifiable from the features + action "
-                            "among decoy frames -- see the CONTRASTIVE note under Feedback.)"
-                        )
-                    else:
-                        forward_prediction = (
-                            "(no forward error shown for this transition.)"
-                        )
-                    if t.get("cfd_score") == 0.0 and not t.get("perc_err"):
-                        if t.get("cfd_ambiguous"):
-                            fwd_fb.append(
-                                "CONTRASTIVE: the perception module rendered the TRUE next "
-                                "observation identically to a decoy, so no world knowledge "
-                                "could have identified it -- this miss is a perception "
-                                "limitation, not a dynamics-rule error."
-                            )
-                        else:
-                            fwd_fb.append(
-                                "CONTRASTIVE: given the feature history, the world knowledge and "
-                                "the action, the TRUE next observation could not be picked out "
-                                "among decoy candidates from other moments of play. The dynamics "
-                                "rules do not pin down what actually changes -- revise the world "
-                                "knowledge so the next state is predictable from the current state "
-                                "plus the action."
-                            )
-
-                    fb = inv_fb + fwd_fb
-                    if (
-                        not fb
-                    ):  # selected as imperfect but neither signal is displayable
-                        fb.append(
-                            "This transition scored imperfectly; refine the world knowledge "
-                            "so its dynamics rules pin down what each action changes."
-                            if self.no_id else
-                            "This transition scored imperfectly; refine the world knowledge "
-                            "so feature changes map cleanly to action names and dynamics."
-                        )
-                    records.append(
-                        {
-                            self._evidence_key: inverse_dynamics,
-                            "Forward Prediction": forward_prediction,
-                            "Feedback": "\n".join(fb),
-                        }
-                    )
-            # a couple of CORRECT cases for contrast (keep what already works)
+                nxt = self._next_state_section(t, win, raw_decoy=comp == "perception")
+                if nxt:
+                    record["Next state"] = nxt
+                if comp == "perception" and t.get("cfd_ambiguous") and t.get("cfd_tied_decoy"):
+                    record["Tied candidate (COMPLETE raw observation)"] = t["cfd_tied_decoy"]
+                notes = [analyses[k] for k in ((comp, ti, "inv"), (comp, ti, "fwd"))
+                         if k in analyses]
+                if notes:
+                    record["Analysis (separate diagnosis call)"] = "\n\n".join(notes)
+                record["Outcome"] = self._outcome(t, tr)
+                records.append(record)
+            # a couple of CORRECT cases for contrast
             for t, _ in corrects[:2]:
-                if self.no_id:
-                    # A "correct" case here scored 1.0 on the forward term(s) only, so the
-                    # contrast to draw is about the features that made the true next state
-                    # identifiable -- not about an action the scorer never looked at.
-                    correct_id = {
-                        "perceive(state_1)": t["z_t"],
-                        "perceive(state_2)": t["z_t1"],
-                        "action taken (a_t)": repr(t["tr"].action),
-                    }
-                    correct_fb = (
-                        f"Scored perfectly on this transition after {t['tr'].action!r} -- the "
-                        f"features carried enough of the state to pin down the true next "
-                        f"observation against near-miss alternatives. Note WHAT made that "
-                        f"work and keep it intact when revising the rest."
-                    )
-                    records.append(
-                        {
-                            self._evidence_key: correct_id,
-                            "Forward Prediction": "(correct case, shown for contrast)",
-                            "Feedback": correct_fb,
-                        }
-                    )
-                    continue
-                if self.id_set_loss:
-                    correct_id = {
-                        "perceive(state_1)": t["z_t"],
-                        "perceive(state_2)": t["z_t1"],
-                        "predicted action set": repr(t["pred"]),
-                        "TRUE action": repr(t["tr"].action),
-                    }
-                    correct_fb = (
-                        f"Correctly identified {t['tr'].action!r} with a SINGLETON set -- "
-                        f"note WHAT made this decisive (which rule or feature); keep that "
-                        f"intact when revising the rest."
-                    )
-                else:
-                    correct_id = {
-                        "perceive(state_1)": t["z_t"],
-                        "perceive(state_2)": t["z_t1"],
-                        "predicted action": repr(t["tr"].action),
-                        "TRUE action": repr(t["tr"].action),
-                    }
-                    correct_fb = (
-                        f"Correctly identified {t['tr'].action!r} -- note WHAT made this "
-                        f"decisive (which rule or feature); keep that intact when revising "
-                        f"the rest."
-                    )
-                records.append(
-                    {
-                        self._evidence_key: correct_id,
-                        "Forward Prediction": "(correct case, shown for contrast)",
-                        "Feedback": correct_fb,
-                    }
-                )
+                records.append({
+                    "Transition": {
+                        rec_keys[0]: t["z_t"],
+                        rec_keys[1]: t["z_t1"],
+                        "action taken": repr(t["tr"].action),
+                    },
+                    "Outcome": "Every scored question answered correctly.",
+                })
             dataset[comp] = records or [
-                {
-                    self._evidence_key: "(no failures in this minibatch)",
-                    "Forward Prediction": "(no failures in this minibatch)",
-                    "Feedback": "No failures in this minibatch; keep the component as-is or make it more robust.",
-                }
+                {"Outcome": "No failures in this minibatch."}
             ]
         return dataset
+
+    def _attach_images(self, section: dict, tr, win) -> None:
+        """--image-mode: a rendered image of each state, labeled to match the STATE[...]
+        (or state_1/state_2) references in the transition."""
+        frames = (
+            _window_frames_near(win, self.image_window)
+            if win is not None
+            else (("state_1", tr.x_t), ("state_2", tr.x_t1))
+        )
+        for lbl, raw in frames:
+            b = grid_b64(raw, self.cell)
+            if b:
+                key = f"image_STATE[{lbl}]" if win is not None else f"image_{lbl}"
+                section[key] = self.image_cls(base64_data=b[0], media_type=b[1])
+
+    def _next_state_section(self, t, win, *, raw_decoy: bool) -> str:
+        """What F was asked about the next state and what it answered, when it missed."""
+        parts = []
+        if self.fd_reflect and t.get("z_hat") and t.get("fd_score", 1.0) < 0.999:
+            parts.append(_forward_section(t, win=win))
+        if t.get("cfd_score") == 0.0 and not t.get("perc_err"):
+            p, ti, rend = t.get("cfd_pred"), t.get("cfd_true_idx"), t.get("cfd_rendered")
+            n = len(rend) if rend else None
+            lines = [
+                (f"F picked candidate {p}" if p is not None
+                 else "F gave no valid candidate number")
+                + (f" of {n}" if n else "")
+                + (f"; the true next observation is candidate {ti}." if ti else ".")
+            ]
+            if rend and p and ti and 1 <= p <= len(rend) and 1 <= ti <= len(rend):
+                lines.append(
+                    f"P's output for candidate {p} compared with its output for the true "
+                    f"next observation ('-' true, '+' candidate {p}):\n"
+                    + _line_diff(rend[ti - 1], rend[p - 1])
+                )
+            if t.get("cfd_ambiguous"):
+                lines.append(
+                    "P's output for the true next observation is identical to its output "
+                    "for another candidate"
+                    + (" (that candidate's raw observation is shown below)." if raw_decoy
+                       else ".")
+                )
+            resp = t.get("cfd_response") or ""
+            lines.append("F's reasoning:\n"
+                         + _clip_reasoning(_parse_tag(resp, "reasoning") or resp))
+            parts.append("\n".join(lines))
+        return "\n\n".join(parts)
+
+    def _outcome(self, t, tr) -> str:
+        """One line per scored question: right or wrong, nothing more."""
+        out = []
+        if t.get("perc_err"):
+            out.append(f"perceive() raised: {t['perc_err']}")
+        if not self.no_id:
+            if t.get("id_score", 1.0) >= 1.0:
+                out.append(f"action: correct ({tr.action!r}).")
+            elif self.id_set_loss and t.get("id_hit"):
+                out.append(f"action: F answered the set {t['pred']!r}, which contains the "
+                           f"true action {tr.action!r}; credit 1/{t.get('id_set_size', 0)}.")
+            elif self.id_set_loss:
+                out.append(f"action: F answered the set {t['pred']!r}, which does not "
+                           f"contain the true action {tr.action!r}.")
+            else:
+                out.append(f"action: F answered {t['pred']!r}; the true action is "
+                           f"{tr.action!r}.")
+        if self.fd_weight > 0.0 and t.get("z_hat"):
+            out.append(f"next-state prediction: match {t.get('fd_score', 0.0):.2f}.")
+        if t.get("cfd_score") is not None:
+            out.append("next-state choice: "
+                       + ("correct." if t["cfd_score"] == 1.0 else "wrong."))
+        return "\n".join(out) or "(scored below 1.0)"
 
 
 # ---------------------------------------------------------------------------
@@ -2878,249 +2934,364 @@ _SCHEMA_ARC = """  (A) ARC integer grid -- a marker line `<grid_0>` (there may b
         (integers outside 0-11 can occur; they render as a neutral gray.)
       The IMAGE you are shown is exactly these integers painted with the palette above, so a region you SEE as e.g. maroon corresponds to grid cells whose value is 9, sky-blue to 8, green to 3, etc. Use the palette to translate what you see in the image into the integer values your text parser must look for."""
 
+_SCHEMA_HEXGRID = """  a board of 64 lines, each line exactly 64 characters, one character per cell. Each character is a lowercase hex digit 0-f: the cell's value (0-15). Line 0 is the top row; within a line, character 0 is the leftmost column. Nothing else is in the string -- no header, no separators, no metadata. For example (the first lines of a board):
+        5555444444444444444444444444444444444444444444444444444444444444
+        5555444444444444444444444444444444444444444444444444444444444444
+        ... (64 lines in all)
+      Parse it as: grid = [[int(c, 16) for c in line] for line in observation.split()]  # grid[y][x]
+      A cell is addressed (x, y): x the column, y the row -- the same order as the click:X,Y action."""
+
 _SCHEMA_AUTUMN = """  (B) Autumn string grid -- a JSON 2D array of lowercase colour-NAME strings embedded in the text, e.g. [["black","gold",...],["black","blue",...], ...] in a black-background world, or [["skyblue","skyblue",...],["skyblue","brown",...], ...] in a skyblue one. Cells are names like "black","white","gray","grey","skyblue","lightblue","blue","darkblue","red","green","darkgreen","limegreen","gold","yellow","orange","brown","tan","pink","mediumpurple","purple".
       The BACKGROUND (empty-cell) colour DIFFERS BETWEEN WORLDS (black, white, skyblue, gray, ...). Never hardcode "black": determine the background as the dominant colour of the grid and filter on that.
       IMPORTANT: the whole 2D array is one CONTIGUOUS JSON value (it is NOT split one-row-per-line; do not iterate over text lines looking for a row each). The first row is NOT always black (e.g. it may start with [["gray",...). Parse it robustly and directly, e.g.:
           s = obs.find("[["); e = obs.rfind("]]") + 2
-          grid = json.loads(obs[s:e])   # grid[r][c] is the colour-name string at row r, col c
-      Then summarise the cells that are NOT the background colour (their (row,col,colour)), so the action between two states is recoverable from the two summaries."""
+          grid = json.loads(obs[s:e])   # grid[r][c] is the colour-name string at row r, col c"""
+
+_SCHEMA_CRAFTAX_INTS = """  (C) Craftax integer state -- three 9x11 INTEGER grids and one number vector, each a marker line followed by a single JSON value on ONE line:
+        GRID0
+        [[2,2,5, ... 11 entries],[...], ... 9 rows]
+        GRID1
+        [[0,0,0, ...], ...]
+        GRID2
+        [[0,0,0, ...], ...]
+        VEC
+        [0,0, ... ,9.0,9,9,9,9,0,1,1,1,3,0.7969251871109009,0, ...]
+      Every grid is exactly 9 rows x 11 columns of small integers; a row is never split across lines. The three grids describe the SAME 9x11 cells from three channels, so read them together cell by cell. A cell whose content is unavailable is -1 in ALL THREE grids. VEC is a flat JSON list of 48 numbers, ints and floats mixed (floats at full precision).
+      NOTHING in this observation is named. What each integer means, what each of the three channels holds, and what each VEC slot tracks is exactly what your module has to work out -- from how those numbers move with the actions shown in the feedback."""
+
+_SCHEMA_CRAFTAX_PIXELS = """  (D) Craftax rendered frame -- the observation is NOT the state text, it is a filesystem PATH to one PNG image and nothing else, e.g.
+        /home/user/repo/offline_learning/craftax_data/run1_100/pixels/frames/0078e596b2be42b0012f86ee20b22a5c4b78676e996dd0e3771f436cfb60bcb4.png
+      perceive() must open it and do its own image processing; `numpy` and `PIL` are importable:
+        import numpy as np
+        from PIL import Image
+        img = np.asarray(Image.open(observation_history[-1].strip()).convert("RGB"))  # (832, 704, 3) uint8
+      The file NAME is a content hash: it encodes nothing about which step or which episode the frame comes from, so there is nothing to read off the string itself. Open ONLY the path you are given -- never list that directory, never open a neighbouring frame, never read any other file: the answer is supposed to come from the picture.
+      What the picture shows, and which of it matters, is exactly what your module has to work out."""
+
+_SCHEMA_CRAFTAX_TEXT = """  (E) Craftax text render -- `Map:` then one `X, Y: name` line per visible cell (X and Y are signed and both can be negative), a blank line, then `Inventory:` and one `Field: value` line per field, e.g.
+        Map:
+        -5, -4: grass
+        -4, -4: tree
+        ...
+        Inventory:
+        Wood: 3
+        Health: 9.0
+        Direction: up
+      Field names and value types vary with what the player carries, so parse the lines generically rather than assuming a fixed set or order."""
+
+_SCHEMA_CRAFTAX_FOOTER = """- Parse defensively: never assume a fixed shape or a fixed set of fields; on any parse error, unreadable file or unexpected content return a best-effort summary string (never raise, never return empty)."""
 
 _SCHEMA_FOOTER = """- Parse defensively: the grid may be 64+ rows; never assume only the first row(s) exist; never assume a fixed length per row; on any parse error return a best-effort summary string (never raise, never return empty)."""
 
 
-def observation_schema(env_name: str | None = None) -> str:
-    """The OBSERVATION SCHEMA scoped to env_name: only the relevant grid format/palette."""
-    if env_name == "autumn":
+# The pixel arm needs its own intro: there the string is short and complete, and the
+# state lives in the file it points at, so the "much longer at runtime" warning the
+# other encodings need would be actively misleading.
+_SCHEMA_INTRO_PIXELS = """OBSERVATION SCHEMA (this describes the string `observation_history[-1]` that perceive() is given at RUNTIME):
+- It is a single TEXT string (not a Python object), and the whole string is shown below"""
+
+_SCHEMA_CRAFTAX = {
+    "craftax_ints": (_SCHEMA_CRAFTAX_INTS, ", encoded as the integer channels below:",
+                     _SCHEMA_INTRO),
+    "craftax_pixels": (_SCHEMA_CRAFTAX_PIXELS, " -- it is an image PATH:",
+                       _SCHEMA_INTRO_PIXELS),
+    "craftax_text": (_SCHEMA_CRAFTAX_TEXT, ", encoded as the text render below:",
+                     _SCHEMA_INTRO),
+}
+
+
+def observation_schema(env_name: str | None = None,
+                       arg: str = "observation_history[-1]") -> str:
+    """The OBSERVATION SCHEMA scoped to env_name: only the relevant encoding. `arg` is how
+    perceive() receives the current observation (`observation` under a recursive P)."""
+    if env_name in _SCHEMA_CRAFTAX:
+        body, conj, intro = _SCHEMA_CRAFTAX[env_name]
+        return (f"{intro}{conj}\n{body}\n{_SCHEMA_CRAFTAX_FOOTER}"
+                .replace("observation_history[-1]", arg))
+    if env_name == "hexgrid":
+        body, conj = _SCHEMA_HEXGRID, ", encoded as"
+    elif env_name == "autumn":
         body, conj = _SCHEMA_AUTUMN, ", encoded as the grid below:"
     elif env_name == "arc_agi":
         body, conj = _SCHEMA_ARC, ", encoded as the grid below:"
     else:  # unknown -> describe BOTH (back-compat)
         body = _SCHEMA_ARC + "\n" + _SCHEMA_AUTUMN
         conj = " and must handle either of the two encodings below (detect which is present):"
-    return f"{_SCHEMA_INTRO}{conj}\n{body}\n{_SCHEMA_FOOTER}"
+    return (f"{_SCHEMA_INTRO}{conj}\n{body}\n{_SCHEMA_FOOTER}"
+            .replace("observation_history[-1]", arg))
 
 
 OBSERVATION_SCHEMA = observation_schema(
     None
 )  # module default (both formats), back-compat
 
-# Per-component proposal templates: the default framing is "write a new
-# instruction"; for the code component we reframe to "rewrite the Python module".
-REFLECTION_TEMPLATES = {
-    "perception": f"""You are improving a Python perception module for a grid environment.
+# Per-component proposal templates. Each states the task -- the contract the component
+# must meet and what F is asked with it -- shows the current component and the examples,
+# and asks for a rewrite. Nothing says HOW to fix a miss: the reflector transcribes
+# whatever explanation its prompt verbalizes, so the templates carry no advice and the
+# examples carry facts only (see make_reflective_dataset). The one rule kept is the
+# generality rule for world knowledge, which guards a real exploit (memorized
+# step->action tables).
 
-It must define `perceive(observation_history: list[str]) -> str`; observation_history[-1] is the current raw observation. It must output a concise (<2000 char) text summary of decision-relevant features, never raise, never return empty. Its output over a window of consecutive states (several steps before and after a transition, when context is available) is consumed WITHOUT the raw grid to identify the action taken between the two center states.
-
-{OBSERVATION_SCHEMA}
-
-Current module:
-```
-<curr_param>
-```
-
-Execution feedback (each failure shows the predicted vs TRUE action, the reasoning of F -- which sees ONLY P's text output, not the frames -- when coming up with the predicted action, and whether P emitted IDENTICAL features for both states -- read these carefully; if P's output does not change between two consecutive states, the abstraction is dropping decision-relevant state):
-```
-<side_info>
-```
-
-Rewrite the FULL module so its output moves whenever the world moves and makes the action recoverable from the feature trajectory -- including cases where the evidence lies several steps away from the masked action. Provide the complete module within ``` blocks.""",
-    "world_knowledge": (
-        "You maintain a WORLD KNOWLEDGE block: a concise and general understanding of how this environment works.\n\n"
-        "=== DEFAULT KNOWLEDGE (always-true facts; fixed and always supplied to the predictors alongside your block) ===\n"
-        f"{DEFAULT_KNOWLEDGE}\n"
-        "=== END DEFAULT KNOWLEDGE ===\n\n"
-        "Do NOT restate the DEFAULT KNOWLEDGE in your block -- it is always provided; add only what it does not already cover.\n\n"
-        "Current world knowledge:\n"
-        "```\n"
-        "<curr_param>\n"
-        "```\n\n"
-        "Feedback:\n"
-        "```\n"
-        "<side_info>\n"
-        "```\n\n"
-        "CRITICAL -- GENERALIZE, do NOT memorize the dataset: never write rules that key off a specific step/timestep number or a specific concrete state/coordinate set and map it to an action (e.g. 'Step 3 -> left', 'when points are {(2,2),(2,6),...} -> right'). The step counter and absolute positions do NOT determine the action and such per-instance mappings will NOT transfer to held-out states -- they are memorization, not knowledge. State ONLY general, transferable dynamics: how each action transforms the features in a way that applies to ANY state (e.g. 'left shifts every point one column toward smaller x'). If an action's effect is genuinely indeterminate from the state change, say so as a general rule rather than enumerating instances.\n\n"
-        "If -- and only if -- an action produces no visible change anywhere in the shown window, it may act on latent state (selection, mode toggles, arming); in that case describe the dynamics of the latent states underlying the environment. Verify against the window first: the predictor sees several steps before and after the masked action, and an action's effect may be delayed by several steps or may change many cells at once -- explain visible changes as visible dynamics rather than attributing them to hidden state.\n\n"
-        "The current block was written by a previous model from partial evidence and is EXPECTED to contain wrong rules. Deleting a wrong rule is worth as much as adding a right one.\n\n"
-        "Step 1 -- AUDIT (plain text, no code fences): check every rule in the current block against EVERY labeled step in the shown windows (not only the masked centers). List each rule that any shown step contradicts. A wrong prediction alone does not falsify a rule -- only the shown windows can.\n\n"
-        "Step 2 -- TABULATE (plain text, no code fences): for each action label appearing anywhere in the windows, note what feature change followed it in every instance. State any exceptionless regularity, and flag any action whose current rule disagrees with these instances. An action's parameters (e.g. click coordinates) need not have any local observable effect at those coordinates.\n\n"
-        "Step 3 -- REWRITE the FULL world knowledge block: concise, general, sufficient to map feature changes -- across the whole shown window, not just the center pair -- to action names. Contradicted rules must be corrected or removed -- never preserved behind exceptions, and never rescued by unobservable machinery (off-screen objects, moving viewports, coordinate-frame shifts). Provide the block within ``` fences -- the ONLY fenced block in your reply -- and AFTER the closing fence a <changes> list naming each rule you removed, revised, or added and the shown case motivating it."
-    ),
-}
-
-
-# --no-id template surgery. The proposer's OWN INSTRUCTIONS are inverse-dynamics-framed
-# ("identify the action taken", "makes the action recoverable", "map feature changes to
-# action names"), so suppressing the ID signal from the reflective dataset is not enough:
-# the task statement itself has to be restated in terms of the surviving contrastive
-# forward objective, or the proposer keeps optimizing for an objective the scorer no
-# longer measures. Each swap asserts its source string is present, so an edit to
-# REFLECTION_TEMPLATES that moves one of these sentences fails loudly instead of silently
-# leaving the ablation with ID framing.
-_NO_ID_TEMPLATE_SWAPS = {
-    "perception": [
-        (
-            "Its output over a window of consecutive states (several steps before and "
-            "after a transition, when context is available) is consumed WITHOUT the raw "
-            "grid to identify the action taken between the two center states.",
-            "Its output over a window of consecutive states (several steps before and "
-            "after a transition, when context is available) is consumed WITHOUT the raw "
-            "grid to identify which of several candidate observations is the TRUE next "
-            "state, given the history and the action just taken. The decoys are near "
-            "misses drawn from other moments of the same game, so the features must "
-            "preserve exactly what distinguishes this next state from a similar one.",
-        ),
-        (
-            "Execution feedback (each failure shows the predicted vs TRUE action, the "
-            "reasoning of F -- which sees ONLY P's text output, not the frames -- when "
-            "coming up with the predicted action, and whether P emitted IDENTICAL "
-            "features for both states -- read these carefully; if P's output does not "
-            "change between two consecutive states, the abstraction is dropping "
-            "decision-relevant state):",
-            "Execution feedback (each failure shows the transition and the action taken, "
-            "whether the TRUE next observation could be picked out among near-miss "
-            "decoys, whether P rendered the true next state IDENTICALLY to a decoy, and "
-            "whether P emitted IDENTICAL features for both states -- read these "
-            "carefully; if P's output does not change between two consecutive states, "
-            "the abstraction is dropping decision-relevant state):",
-        ),
-        (
-            "Rewrite the FULL module so its output moves whenever the world moves and "
-            "makes the action recoverable from the feature trajectory -- including cases "
-            "where the evidence lies several steps away from the masked action. Provide "
-            "the complete module within ``` blocks.",
-            "Rewrite the FULL module so its output moves whenever the world moves and "
-            "preserves enough of the grid's actual content that the true next state is "
-            "distinguishable from near-miss frames of the same game -- including cases "
-            "where the evidence lies several steps away from the transition. Do not "
-            "abstract away the state details that separate one moment of play from "
-            "another. Provide the complete module within ``` blocks.",
-        ),
-    ],
-    "world_knowledge": [
-        (
-            "Verify against the window first: the predictor sees several steps before and "
-            "after the masked action, and an action's effect may be delayed by several "
-            "steps or may change many cells at once",
-            "Verify against the window first: the predictor sees several steps before and "
-            "after the transition, and an action's effect may be delayed by several "
-            "steps or may change many cells at once",
-        ),
-        (
-            "Step 2 -- TABULATE (plain text, no code fences): for each action label "
-            "appearing anywhere in the windows, note what feature change followed it in "
-            "every instance. State any exceptionless regularity, and flag any action "
-            "whose current rule disagrees with these instances.",
-            "Step 2 -- TABULATE (plain text, no code fences): for each action label "
-            "appearing anywhere in the windows, note exactly what feature change followed "
-            "it in every instance, including what stayed the same. State any exceptionless "
-            "regularity, and flag any action whose current rule disagrees with these "
-            "instances.",
-        ),
-        (
-            "Step 3 -- REWRITE the FULL world knowledge block: concise, general, "
-            "sufficient to map feature changes -- across the whole shown window, not just "
-            "the center pair -- to action names.",
-            "Step 3 -- REWRITE the FULL world knowledge block: concise, general, "
-            "sufficient to PREDICT the next features from the current ones plus the "
-            "action -- across the whole shown window, not just the center pair -- "
-            "precisely enough to tell the true next state apart from a near-miss "
-            "alternative.",
-        ),
-    ],
-    # The OBSERVATION SCHEMA is spliced into the perception template by
-    # observation_schema(); its closing sentence motivates the summary by inverse
-    # dynamics, so it needs the same treatment. Keyed separately because only the autumn
-    # variant carries such a sentence, so the swap is presence-conditional.
-    "_schema": [
-        (
-            "so the action between two states is recoverable from the two summaries.",
-            "so the true next state is distinguishable from a near-miss frame of the "
-            "same game.",
-        ),
-    ],
-}
-
-
-# Backstop for the swaps above: after rewriting, no proposer template may still ask for
-# inverse dynamics. Cheaper to maintain than the per-sentence asserts and catches new ID
-# framing added anywhere in the templates or in a future OBSERVATION SCHEMA.
-_NO_ID_BANNED = re.compile(
-    r"identify the action|action taken between|masked action|recover\w* the action"
-    r"|the action .{0,40}\bis recoverable|action is recoverable|recoverable from the "
-    r"(?:feature|two)|to action names|predicted vs TRUE action|predicted action",
-    re.I,
-)
-
-
-def _apply_no_id_swaps(comp: str, text: str, *, required: bool = True) -> str:
-    for src, dst in _NO_ID_TEMPLATE_SWAPS[comp]:
-        if src not in text:
-            if not required:
-                continue
-            raise RuntimeError(
-                f"--no-id: the {comp} reflection template no longer contains the "
-                f"inverse-dynamics sentence this ablation must replace; update "
-                f"_NO_ID_TEMPLATE_SWAPS. Missing: {src[:80]!r}..."
-            )
-        text = text.replace(src, dst)
-    return text
-
-
-# The perception template's contract sentence, and what replaces it under a perception
-# history (--perception-history N > 1). N = 1 keeps the template byte-identical.
+# The perception contract, in three variants: a single observation (default), a
+# history of the last N observations (--perception-history N > 1), a recursive P
+# (--recursive-p).
 _P_CONTRACT = ("It must define `perceive(observation_history: list[str]) -> str`; "
-               "observation_history[-1] is the current raw observation.")
+               "observation_history[-1] is the current raw observation. The output must "
+               "stay under 2000 characters.")
 _P_CONTRACT_HISTORY = (
     "It must define `perceive(observation_history: list[str]) -> str`. "
     "observation_history holds the most recent raw observations of the episode, OLDEST "
     "FIRST: up to {n} of them, fewer near the start of an episode (possibly only one). "
     "observation_history[-1] is the current raw observation; every element has the format "
     "described in the OBSERVATION SCHEMA below, and the actions taken between them are NOT "
-    "included. The output is used as the features of the CURRENT state, so earlier "
-    "observations are there to help describe it -- e.g. to report what just changed, or to "
-    "track state the current frame alone does not show.")
+    "included. The output is used as the features of the CURRENT state. The output must "
+    "stay under 2000 characters.")
+_P_CONTRACT_RECURSIVE = (
+    "It must define `perceive(prev: str, observation: str) -> str`. It is applied "
+    "RECURSIVELY along each episode: `prev` is perceive()'s OWN output for the previous "
+    "observation of the episode (\"\" at the first one) and `observation` is the current "
+    "raw observation, in the format described in the OBSERVATION SCHEMA below. The actions "
+    "taken are NOT given. The output is at once the features of the CURRENT state and the "
+    "ONLY memory carried to the next call. The output must stay under {cap} characters (a "
+    "longer one is an error).")
+# The belief writer's note that the features it reads carry memory (--recursive-p only).
+_B_RECURSIVE_NOTE = (
+    "The features come from a RECURSIVE perception module: each state's features are "
+    "written from the previous state's features plus the current frame (never the "
+    "action), so they may carry memory of earlier steps.")
+
+_B_GENERALITY = (
+    "Rules must be general: do not key a rule to a step number, a specific position or a "
+    "specific state. Such rules do not transfer to held-out states.")
+
+_EXAMPLES_HEADER = "Examples from the latest evaluation (failures, then a few correct cases):"
+
+
+def _objective_statement(component: str, *, no_id: bool = False,
+                         contrastive_fd: bool = False, cfd_raw_targets: bool = False,
+                         fd_scorer: str = "none", composite: str = "additive",
+                         recursive=None) -> str:
+    """What F is asked with the component, built from the terms actually scored. The
+    defaults (inverse dynamics only) describe the callers that pass no objective."""
+    if component == "perception":
+        reader = ("P's output is read by a predictor F, which never sees the raw "
+                  "observations: F gets P's output for the states of a transition, "
+                  "together with a world knowledge block")
+    else:
+        reader = ("Your block is read by a predictor F together with the output of a "
+                  "perception module P for the states of a transition; F never sees the "
+                  "raw observations")
+    qs = []
+    if not no_id:
+        qs.append("which action was taken between the two states")
+    if fd_scorer != "none":
+        qs.append("what P's output for the next state will be, given the action taken "
+                  "(compared with P's actual output)")
+    if contrastive_fd:
+        shown = ("as the raw observation" if cfd_raw_targets
+                 else "as P's output for it, computed from the same previous output"
+                 if recursive is not None else "as P's output for it")
+        qs.append("which of several candidate next observations is the true one, given "
+                  f"the action taken (each candidate is shown {shown}; the others are "
+                  "observations from other moments of play)")
+    if len(qs) == 1:
+        text = f"{reader}. For each training transition F is asked {qs[0]}."
+    else:
+        text = (f"{reader}. For each training transition F is asked: "
+                + "; ".join(f"({chr(97 + i)}) {q}" for i, q in enumerate(qs)) + ".")
+    if composite == "min" and len(qs) > 1:
+        text += " A transition counts as correct only when every answer is correct."
+    return text
+
+
+# Backstop for --no-id: no proposer template may still ask for inverse dynamics.
+_NO_ID_BANNED = re.compile(
+    r"identify the action|action taken between|masked action|recover\w* the action"
+    r"|the action .{0,40}\bis recoverable|action is recoverable|recoverable from the "
+    r"(?:feature|two)|to action names|predicted vs TRUE action|predicted action"
+    r"|which action was taken",
+    re.I,
+)
+
+
+# --p-edits: P comes back as a patch. A module of ~60k chars rewritten in full is ~13k
+# output tokens per proposal, which on a slow reflector is most of the call. The
+# proposer may still send the whole module when the change is sweeping.
+_P_EDIT_ASK = (
+    "Change the module to improve these results. Give the change as a unified diff "
+    "against the current module, in ```diff blocks: `@@` hunk headers (their line "
+    "numbers are ignored), then ` ` context, `-` removed and `+` added lines. Each "
+    "hunk's context and removed lines are found in the module by exact text, so copy "
+    "them verbatim, indentation included, and include enough context that they occur "
+    "only once. Hunks are applied in order. If the change reworks most of the module, "
+    "give the complete module in a single ```python block instead."
+)
+
+_P_EDIT_REPAIR = (
+    "\n\n=== YOUR PREVIOUS REPLY COULD NOT BE APPLIED ===\n{error}\n\n"
+    "The patch you sent:\n```diff\n{patch}\n```\n\n"
+    "Send the same change again as a complete corrected patch (every hunk, not only the "
+    "failing one), copying context and removed lines verbatim from the current module "
+    "above; or send the complete module in a single ```python block."
+)
+
+_FENCE_RE = re.compile(r"```([A-Za-z]*)[ \t]*\n(.*?)```", re.DOTALL)
+
+
+def apply_perception_reply(parent: str, reply: str) -> tuple[str | None, str, str]:
+    """(module, kind, error) from a --p-edits reply. kind is "diff" when the reply's
+    ```diff/```patch blocks (or unlabelled blocks shaped like a diff) were applied to
+    `parent`, "full" when it sent a whole module instead; module is None on a failure,
+    with `error` saying why, worded for the proposer."""
+    blocks = _FENCE_RE.findall(reply or "")
+    patches = [body for lang, body in blocks
+               if lang.lower() in ("diff", "patch")
+               or (not lang and looks_like_unified_diff(body))]
+    if not patches and looks_like_unified_diff(reply or ""):
+        patches = [reply]
+    if patches:
+        module, err = apply_unified_diff(parent, "\n".join(p.rstrip("\n") for p in patches))
+        if module is None:
+            return None, "diff", err
+        return module, "diff", ""
+    module = _clean_component("perception", extract_proposed_text(reply or ""))
+    if "def perceive" not in module:
+        return None, "full", ("The reply had neither a ```diff patch nor a complete module "
+                              "defining perceive().")
+    # A reply without a patch replaces the whole module, so a fragment that only
+    # redefines perceive() (its helpers left in the parent) would run with every helper
+    # undefined -- and a wrapper that catches the NameError scores as a constant P.
+    try:
+        missing = _unbound_names(module)
+    except SyntaxError as e:
+        return None, "full", f"The module does not parse: {e}."
+    if missing:
+        return None, "full", (
+            "A reply without a ```diff patch replaces the whole module, but this one uses "
+            f"names it never defines: {', '.join(missing)}. Send the change as a ```diff "
+            "against the current module, or the complete module.")
+    return module, "full", ""
+
+
+def _unbound_names(code: str) -> list[str]:
+    """Names the module reads but binds nowhere (and that are not builtins). Scope-blind
+    on purpose: a name bound anywhere counts as defined, so this only flags names that
+    cannot resolve under any scope -- the helpers a fragment leaves behind."""
+    tree = ast.parse(code)
+    bound, loaded = set(dir(builtins)) | {"__name__", "__file__", "__doc__"}, set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+            return []  # a star import may bind anything
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound.update((a.asname or a.name).split(".")[0] for a in node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+        elif isinstance(node, ast.arg):
+            bound.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bound.add(node.rest)
+        elif isinstance(node, ast.Name):
+            (loaded if isinstance(node.ctx, ast.Load) else bound).add(node.id)
+    return sorted(loaded - bound)
+
+
+def _append_prompt(prompt, text: str):
+    """`text` added to a reflection prompt: a string, or a messages list with images."""
+    if isinstance(prompt, str):
+        return prompt + text
+    msgs = [dict(m) for m in prompt]
+    msgs[-1]["content"] = list(msgs[-1]["content"]) + [{"type": "text", "text": text}]
+    return msgs
+
+
+_P_EDITS = Counter()  # per-process: how --p-edits proposals came back
+
+
+def propose_perception_edit(reflection_lm, prompt, parent: str) -> str:
+    """One --p-edits proposal: ask, apply; on a patch that does not apply, ask once more
+    with the error, then give up (the iteration errors and adds no node)."""
+    reply = reflection_lm(prompt)
+    module, kind, err = apply_perception_reply(parent, reply)
+    if module is None:
+        _P_EDITS["repair"] += 1
+        patch = "\n".join(b for lang, b in _FENCE_RE.findall(reply or "")
+                          if lang.lower() in ("diff", "patch", "")) or (reply or "")[-4000:]
+        reply = reflection_lm(_append_prompt(prompt, _P_EDIT_REPAIR.format(
+            error=err, patch=patch.rstrip("\n"))))
+        module, kind, err = apply_perception_reply(parent, reply)
+        if module is None:
+            _P_EDITS["failed"] += 1
+            raise ValueError(f"--p-edits: patch did not apply after one repair: {err[:300]}")
+    _P_EDITS[kind] += 1
+    return module
 
 
 def build_reflection_templates(env_name: str | None = None, no_id: bool = False,
-                               perception_history: int = 1) -> dict:
-    """REFLECTION_TEMPLATES with the OBSERVATION SCHEMA scoped to env_name (autumn/arc_agi ->
-    only that grid format; None -> both). Pass the running env to avoid leaking the other
-    env's format/palette into the proposed perception code.
+                               perception_history: int = 1, recursive=None, *,
+                               contrastive_fd: bool = False, cfd_raw_targets: bool = False,
+                               fd_scorer: str = "none", composite: str = "additive",
+                               p_edits: bool = False) -> dict:
+    """The proposer templates (<curr_param> and <side_info> are filled per call).
 
-    no_id=True (the --no-id objective ablation) additionally restates the proposer's task
-    in terms of the contrastive forward objective; see _NO_ID_TEMPLATE_SWAPS.
-
-    perception_history > 1 tells the proposer that perceive() receives that many recent
-    observations rather than only the current one (see PERCEPTION HISTORY)."""
-    perception = REFLECTION_TEMPLATES["perception"].replace(
-        OBSERVATION_SCHEMA, observation_schema(env_name)
+    env_name scopes the OBSERVATION SCHEMA (autumn/arc_agi/craftax_* -> only that
+    format; None -> both grid formats). no_id, contrastive_fd, cfd_raw_targets,
+    fd_scorer and composite describe the objective actually scored, so the task
+    statement names only those terms. perception_history > 1 and recursive (a
+    Recursive spec) choose the perceive() contract. p_edits asks for P's change as a
+    patch (see apply_perception_reply) instead of the whole module again."""
+    obj = dict(no_id=no_id, contrastive_fd=contrastive_fd, cfd_raw_targets=cfd_raw_targets,
+               fd_scorer=fd_scorer, composite=composite, recursive=recursive)
+    if recursive is not None:
+        contract = _P_CONTRACT_RECURSIVE.format(cap=recursive.state_cap)
+    elif perception_history > 1:
+        contract = _P_CONTRACT_HISTORY.format(n=perception_history)
+    else:
+        contract = _P_CONTRACT
+    perception = (
+        "You are improving a Python perception module P for a grid environment.\n\n"
+        f"{contract}\n\n"
+        f"{_objective_statement('perception', **obj)}\n\n"
+        f"{observation_schema(env_name, 'observation' if recursive is not None else 'observation_history[-1]')}\n\n"
+        "Current module:\n```\n<curr_param>\n```\n\n"
+        f"{_EXAMPLES_HEADER}\n```\n<side_info>\n```\n\n"
+        + (_P_EDIT_ASK if p_edits else
+           "Rewrite the full module to improve these results. Provide the complete module "
+           "within ``` blocks.")
     )
-    if perception_history > 1:
-        if perception.count(_P_CONTRACT) != 1:
-            raise RuntimeError("perception template: contract sentence moved; "
-                               "update _P_CONTRACT")
-        perception = perception.replace(
-            _P_CONTRACT, _P_CONTRACT_HISTORY.format(n=perception_history))
-    out = {
-        "perception": perception,
-        "world_knowledge": REFLECTION_TEMPLATES["world_knowledge"],
-    }
-    if not no_id:
-        return out
-    out = {c: _apply_no_id_swaps(c, t) for c, t in out.items()}
-    # the schema is spliced into perception; only the autumn variant carries an
-    # inverse-dynamics motivation, so this swap is presence-conditional
-    out["perception"] = _apply_no_id_swaps("_schema", out["perception"], required=False)
-    for comp, text in out.items():
-        m = _NO_ID_BANNED.search(text)
-        if m:
-            raise RuntimeError(
-                f"--no-id: inverse-dynamics framing survives in the {comp} reflection "
-                f"template ({m.group(0)!r} at char {m.start()}). Add a swap to "
-                "_NO_ID_TEMPLATE_SWAPS -- leaving it in makes the proposer optimize an "
-                "objective the scorer no longer measures."
-            )
+    world_knowledge = (
+        "You maintain a WORLD KNOWLEDGE block: general facts about how this environment "
+        "works.\n\n"
+        f"{_objective_statement('world_knowledge', **obj)}\n\n"
+        "=== DEFAULT KNOWLEDGE (always given to F alongside your block) ===\n"
+        f"{DEFAULT_KNOWLEDGE}\n"
+        "=== END DEFAULT KNOWLEDGE ===\n\n"
+        "Do not restate the default knowledge; add only what it does not cover.\n\n"
+        + (f"{_B_RECURSIVE_NOTE}\n\n" if recursive is not None else "")
+        + f"{_B_GENERALITY}\n\n"
+        "Current world knowledge:\n```\n<curr_param>\n```\n\n"
+        f"{_EXAMPLES_HEADER}\n```\n<side_info>\n```\n\n"
+        "Rewrite the full block to improve these results. Give it as the only ``` block "
+        "in your reply."
+    )
+    out = {"perception": perception, "world_knowledge": world_knowledge}
+    if no_id:
+        for comp, text in out.items():
+            m = _NO_ID_BANNED.search(text)
+            if m:
+                raise RuntimeError(
+                    f"--no-id: inverse-dynamics framing survives in the {comp} reflection "
+                    f"template ({m.group(0)!r} at char {m.start()}); the proposer would "
+                    "optimize an objective the scorer no longer measures."
+                )
     return out
+
+
+REFLECTION_TEMPLATES = build_reflection_templates(None)  # both grid formats, ID only
 
 
 class RExPureCandidateSelector:
@@ -3247,8 +3418,7 @@ def render_reflection_prompt(template, current_instruction, records):
     formatted = "\n\n".join(blocks)
     if images:
         formatted = (
-            f"The evaluation data below includes visual content ({len(images)} image(s)). "
-            "Analyze both the text and images when suggesting improvements.\n\n" + formatted
+            f"The examples below include {len(images)} image(s).\n\n" + formatted
         )
     prompt = template.replace("<curr_param>", current_instruction).replace(
         "<side_info>", formatted
@@ -3459,6 +3629,7 @@ def rex_search(
     max_iters=None,
     resume=False,
     propose_batch=1,
+    p_edits=False,
 ):
     """Run REx-pure search over the components of `seed_candidate`. Returns a dict
     with the best-by-train-score candidate, the full pool + per-candidate train
@@ -3547,6 +3718,10 @@ def rex_search(
                 if not records:  # skip a component with no reflective data
                     continue
                 prompt = render_reflection_prompt(templates[name], parent.get(name, ""), records)
+                if p_edits and name == "perception":
+                    new_texts[name] = propose_perception_edit(
+                        reflection_lm, prompt, parent.get(name, ""))
+                    continue
                 out = reflection_lm(prompt)
                 # strip the ``` fence (the proposer's output_extractor step)
                 # BEFORE _clean_component -- otherwise a fenced 'def perceive' is kept
@@ -3707,6 +3882,29 @@ The action was one of:
 Decide which single action was taken, using the two images. Respond as:
 <reasoning>what changed between the images and what action that implies</reasoning>
 <action>the chosen action, copied verbatim from the list</action>"""
+
+
+PREDICT_IMG_SET_TMPL = PREDICT_IMG_TMPL.replace(
+    """Decide which single action was taken, using the two images. Respond as:
+<reasoning>what changed between the images and what action that implies</reasoning>
+<action>the chosen action, copied verbatim from the list</action>""",
+    _SET_ANSWER_TAIL,
+)
+
+
+async def predict_action_set_img(cfg, img_t, img_t1, beliefs, choices, sem):
+    """Set-mode analogue of predict_action_img, so the raw-frame IMAGE baseline is
+    scored by the same id_set_metrics as every other row instead of having its single
+    action string read as a set of characters."""
+    prompt = PREDICT_IMG_SET_TMPL.format(
+        beliefs=beliefs.strip() or "(empty)",
+        default_knowledge=DEFAULT_KNOWLEDGE,
+        choices="\n".join(f"- {c}" for c in choices),
+    )
+    async with sem:
+        text, cost = await _llm_call(cfg, prompt, images=[img_t, img_t1])
+    text = text or ""
+    return _extract_action_set(text, choices), text, cost
 
 
 async def predict_action_img(cfg, img_t, img_t1, beliefs, choices, sem):
@@ -3912,7 +4110,7 @@ async def predict_next_state_from_window_img_aug(cfg, win, action, beliefs, sem,
 
 UPDATE_P_IMG_TMPL = """You are improving a Python perception module for a grid environment.
 
-It must define `perceive(observation_history: list[str]) -> str`. `observation_history[-1]` is the current raw observation TEXT, which your code must parse. Output a concise (<2000 char) text summary of decision-relevant features; never raise, never return empty. Its output over a window of consecutive states (several steps before and after a transition, when context is available) is consumed WITHOUT the raw grid to identify the action taken between the two center states.
+It must define `perceive(observation_history: list[str]) -> str`. `observation_history[-1]` is the current raw observation TEXT, which your code must parse. The output must stay under 2000 characters; never raise, never return empty. A predictor that never sees the raw grid reads the output to identify the action taken between two consecutive states.
 
 A separate WORLD KNOWLEDGE block supplies conventions, so DO NOT put conventions here -- only EXTRACT state features:
 === DEFAULT KNOWLEDGE (always-true facts about this environment) ===
@@ -4051,6 +4249,7 @@ async def eval_on(
     id_n_actions=None,
     credited_scoring=False,
     perception_history=1,
+    recursive=None,
 ):
     """Evaluate on a list of baked {tr, choices} dicts using FIXED choice sets, so
     every method (learned, legacy, baselines) faces identical choices on the test set.
@@ -4073,6 +4272,7 @@ async def eval_on(
     read the trace directly -- no log reconstruction and no LLM replay needed."""
     if not raw_mode:
         check_perception_history(perception_history, context_k)
+        check_recursive(recursive, context_k, perception_history)
     sem = asyncio.Semaphore(concurrency)
     _blind_cache = {}  # (tr identity, choices) -> blind ID score, local to this call
 
@@ -4111,7 +4311,8 @@ async def eval_on(
         tr, choices = inst["tr"], inst["choices"]
         win = None
         if raw_mode and image_mode:
-            pred, reasoning, cost = await predict_action_img(
+            shoot = predict_action_set_img if id_set_loss else predict_action_img
+            pred, reasoning, cost = await shoot(
                 cfg,
                 grid_pil(tr.x_t, cell),
                 grid_pil(tr.x_t1, cell),
@@ -4135,6 +4336,8 @@ async def eval_on(
         else:
             if raw_mode:
                 z_t, z_t1 = tr.x_t[:6000], tr.x_t1[:6000]
+            elif recursive is not None:
+                z_t, z_t1, _ = recursive_pair(code, tr, recursive)
             else:
                 z_t, z_t1 = (
                     run_perceive(code, tr.x_t)[0],
@@ -4229,6 +4432,7 @@ async def eval_fd_on(
     log_path=None,
     credited_scoring=False,
     perception_history=1,
+    recursive=None,
 ):
     """Mean forward-dynamics score on the clean test set: generate Z_hat = Fwd(history,
     A, B) and score it against the TRUE next features P(X_t+1). Secondary readout (the
@@ -4245,6 +4449,7 @@ async def eval_fd_on(
     in terminal output.
     """
     check_perception_history(perception_history, context_k)
+    check_recursive(recursive, context_k, perception_history)
     sem = asyncio.Semaphore(concurrency)
 
     async def one(idx, inst):
@@ -4264,8 +4469,11 @@ async def eval_fd_on(
                 )
                 c += c_blind
         else:
-            z_t = run_perceive(code, tr.x_t)[0]
-            z_t1 = run_perceive(code, tr.x_t1)[0]
+            if recursive is not None:
+                z_t, z_t1, _ = recursive_pair(code, tr, recursive)
+            else:
+                z_t = run_perceive(code, tr.x_t)[0]
+                z_t1 = run_perceive(code, tr.x_t1)[0]
             z_hat, c = await predict_next_state(cfg, z_t, tr.action, beliefs, sem)
             # predict_next_state historically returns only its parsed answer. Reconstruct the
             # deterministic prompt and retain the parsed response so the trace is still useful
@@ -4361,6 +4569,7 @@ async def eval_cfd_on(
     raw_targets=False,
     log_path=None,
     perception_history=1,
+    recursive=None,
 ):
     """HELD-OUT contrastive-FD score: on each baked test item, identify the TRUE next
     observation among that item's baked `cfd_options`.
@@ -4392,12 +4601,21 @@ async def eval_cfd_on(
             "cfd_options -- run bake_decoys over the split first"
         )
     check_perception_history(perception_history, context_k)
+    check_recursive(recursive, context_k, perception_history)
     sem = asyncio.Semaphore(concurrency)
     # option history -> P(option), reused across items (pool frames recur as decoys);
     # with perception_history 1 the history is just the frame
     _popt = {}
 
-    def _render(tr, o):
+    def _render(tr, o, z_t):
+        if recursive is not None:  # P(S_t, option), as in training
+            key = ("recursive", z_t, o)
+            r = _popt.get(key)
+            if r is None:
+                z, e = render_recursive_option(code, z_t, o, recursive.state_cap)
+                r = "(perception error)" if e else (z.strip() or "(empty)")
+                _popt[key] = r
+            return r
         hist = tuple(option_history(tr, o, perception_history))
         r = _popt.get(hist)
         if r is None:
@@ -4412,9 +4630,11 @@ async def eval_cfd_on(
         if context_k > 0:
             win, _ = build_window(code, tr, perception_history)
             z_t = win["z_t"]
+        elif recursive is not None:
+            z_t = recursive_pair(code, tr, recursive)[0]
         else:
             z_t = run_perceive(code, tr.x_t)[0]
-        rendered = None if raw_targets else [_render(tr, o) for o in opts]
+        rendered = None if raw_targets else [_render(tr, o, z_t) for o in opts]
         pred_i, cost, prompt, raw = await predict_true_next_frame(
             cfg, win, z_t, tr.action, beliefs, opts, sem, rendered=rendered
         )
@@ -4511,13 +4731,33 @@ def bake_choices(transitions, action_pool, k, rng):
 # (frame, truth) pair is scored many times over -- and difflib on a ~2.6 KB frame is
 # ~7 ms, which made this 99% of build_data. Pure function of two strings, so memoising it
 # is free: it returns the identical ranking, just once per distinct pair.
+@functools.lru_cache(maxsize=4096)
+def _frame_thumb(path):
+    """A small greyscale thumbnail of an image observation, for _frame_sim."""
+    try:
+        im = PILImage.open(path).convert("L").resize((44, 52))
+    except OSError:
+        return None
+    return im.tobytes()
+
+
 @functools.lru_cache(maxsize=1 << 17)
 def _frame_sim(a, b):
     """Content similarity between two raw frames: cell-wise match fraction when the
     strings are shape-compatible, difflib ratio otherwise. Generic (no task
-    knowledge) -- used only to RANK candidate decoys by closeness to the truth."""
+    knowledge) -- used only to RANK candidate decoys by closeness to the truth.
+
+    When both frames are image observations (craftax pixels), the strings are content
+    hashes: comparing them character by character would rank decoys at random and the
+    arm would silently lose its hard decoys. Compare the PICTURES instead."""
     a = (a or "").strip()
     b = (b or "").strip()
+    pa, pb = image_observation_path(a), image_observation_path(b)
+    if pa is not None and pb is not None:
+        ta, tb = _frame_thumb(pa), _frame_thumb(pb)
+        if ta is not None and tb is not None and len(ta) == len(tb):
+            diff = sum(abs(x - y) for x, y in zip(ta, tb)) / (len(ta) * 255.0)
+            return 1.0 - diff
     if a and len(a) == len(b):
         return sum(x == y for x, y in zip(a, b)) / len(a)
     return difflib.SequenceMatcher(None, a, b).ratio()

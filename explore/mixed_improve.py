@@ -741,7 +741,19 @@ def _llm_retries() -> int:
     return max(0, int(os.getenv("LLM_RETRIES", "4")))
 
 
-_HEDGE_STATS = {"calls": 0, "hedged": 0, "hedge_wins": 0, "retries": 0}
+def _llm_timeout_retries() -> int:
+    """Retries after a request TIMED OUT, capped separately from _llm_retries: the same
+    prompt again under the same deadline mostly times out again, and on a long
+    reflection call each repeat is minutes of billed output. A 429 or a dropped
+    connection still gets the full retry budget."""
+    return max(0, int(os.getenv("LLM_TIMEOUT_RETRIES", "1")))
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    return isinstance(exc, (asyncio.TimeoutError, TimeoutError, litellm.Timeout))
+
+
+_HEDGE_STATS = {"calls": 0, "hedged": 0, "hedge_wins": 0, "retries": 0, "timeouts": 0}
 
 
 def llm_hedge_stats() -> dict:
@@ -845,10 +857,16 @@ async def _responses_request(
         raise last_exc
 
     delay = 2.0
+    timeouts = 0
     for attempt in range(retries + 1):
         try:
             return await _attempt()
-        except Exception:
+        except Exception as e:
+            if _is_timeout(e):
+                timeouts += 1
+                _HEDGE_STATS["timeouts"] += 1
+                if timeouts > _llm_timeout_retries():
+                    raise
             if attempt == retries:
                 raise
             _HEDGE_STATS["retries"] += 1
@@ -894,10 +912,18 @@ async def _llm_call_full(
     model_name = _get_model_name(config)
     logging.info(f"LLM prompt (images={num_imgs}):\n{prompt}")
     timeout_s = _client_override(config, "timeout_s")
+    timeout = timeout_s if timeout_s is not None else _llm_timeout_s()
     api_kwargs = {
         "model": model_name,
         "input": input_data,
-        "timeout": timeout_s if timeout_s is not None else _llm_timeout_s(),
+        "timeout": timeout,
+        # litellm's responses->chat bridge drops `timeout`, and the chat call then
+        # falls back to kwargs["request_timeout"] or 600 s, so a non-streamed call
+        # longer than that was cut off and re-sent. The kwarg is carried through.
+        "request_timeout": timeout,
+        # ...and the OpenAI SDK under it retried a timeout twice more on its own,
+        # unseen by _responses_request's counters. Retries belong to that loop alone.
+        "max_retries": 0,
     }
     if model_name.startswith("openrouter/"):  # have OpenRouter report real cost in usage.cost
         api_kwargs["extra_body"] = {"usage": {"include": True}}
@@ -956,10 +982,13 @@ async def _llm_call_conversational(
     model_name = _get_model_name(config)
     logging.info(f"LLM conversational prompt (turn {len(input_data)}, images={num_imgs}):\n{user_message}")
     timeout_s = _client_override(config, "timeout_s")
+    timeout = timeout_s if timeout_s is not None else _llm_timeout_s()
     api_kwargs = {
         "model": model_name,
         "input": input_data,
-        "timeout": timeout_s if timeout_s is not None else _llm_timeout_s(),
+        "timeout": timeout,
+        "request_timeout": timeout,  # see _llm_call_full
+        "max_retries": 0,
     }
     if model_name.startswith("openrouter/"):  # have OpenRouter report real cost in usage.cost
         api_kwargs["extra_body"] = {"usage": {"include": True}}

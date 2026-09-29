@@ -368,3 +368,190 @@ def test_paired_analysis_never_treats_checkpoints_as_independent_samples():
     assert result["interval_95"][0] <= result["delta"] <= result["interval_95"][1]
     rows[-1]["metrics"] = None
     assert not R.paired_comparison(rows, "Plain", "learned_raw", 4, "change_f1", ["a", "b"])["complete"]
+
+
+# --- Conditions: removing, editing and perturbing the supplied model ---------------
+
+KNOWLEDGE_EDITS = {"games": {"toy": {"full_sha256": C.digest("KNOWN_RULES"), "variants": {
+    "coarse": {"text": "COARSE_RULES", "sha256": C.digest("COARSE_RULES")},
+    "incorrect": {"text": "WRONG_RULES", "sha256": C.digest("WRONG_RULES")}}}}}
+ACTION_EDITS = {"windows": {"w": {"true_action": "click 0 1", "replaced_action": "left",
+                                  "sensitive_any": True, "replacement_diverges": True}}}
+
+
+def forward_jobs(manifest, tmp_path, modes, **kwargs):
+    jobs = E.study_jobs(manifest, cache_dir=tmp_path, forward_modes=set(modes),
+                        reconstruction_modes=set(), checkpoint_labels={"final"}, **kwargs)
+    return {j["mode"]: j for j in jobs if j["kind"] == "forward" and j["horizon"] == 1}
+
+
+def test_knowledge_variants_change_only_the_supplied_dynamics(manifest, tmp_path):
+    jobs = forward_jobs(manifest, tmp_path, {"learned_native"}, horizons=[1],
+                        knowledge_variants=["full", "none", "coarse", "incorrect"],
+                        interventions={"knowledge": KNOWLEDGE_EDITS})
+    assert set(jobs) == {"learned_native", "learned_native@none",
+                         "learned_native@coarse", "learned_native@incorrect"}
+    texts = {"learned_native": "KNOWN_RULES", "learned_native@none": "(empty)",
+             "learned_native@coarse": "COARSE_RULES", "learned_native@incorrect": "WRONG_RULES"}
+    for label, job in jobs.items():
+        assert f"WORLD KNOWLEDGE:\n{texts[label]}\n" in job["prompt"]
+        # Everything but the dynamics block is shared, so a gap cannot come from elsewhere.
+        assert job["prompt"].replace(texts[label], "K") == \
+               jobs["learned_native"]["prompt"].replace("KNOWN_RULES", "K")
+        # The target lives in P's language and does not depend on the dynamics text.
+        assert job["target"] == jobs["learned_native"]["target"]
+    assert jobs["learned_native"]["knowledge_variant_sha256"] == C.digest("KNOWN_RULES")
+    assert jobs["learned_native@none"]["knowledge_variant_sha256"] is None
+    assert jobs["learned_native@coarse"]["knowledge_variant_sha256"] == C.digest("COARSE_RULES")
+
+
+def test_removing_both_reproduces_the_raw_baseline_prompt(manifest, tmp_path):
+    jobs = forward_jobs(manifest, tmp_path, {"raw", "raw_knowledge", "learned_raw"},
+                        horizons=[1], knowledge_variants=["full", "none"])
+    # Raw history with no dynamics text is the existing raw baseline, byte for byte.
+    assert jobs["raw_knowledge@none"]["prompt"] == jobs["raw"]["prompt"]
+    assert jobs["raw_knowledge"]["prompt"] != jobs["raw"]["prompt"]
+    assert "KNOWN_RULES" in jobs["raw_knowledge"]["prompt"]
+    # The raw cells show grids where the learned cells show P's outputs.
+    assert "ENCODED=" not in jobs["raw_knowledge"]["prompt"]
+    assert "ENCODED=" in jobs["learned_raw"]["prompt"]
+    for label in ("raw", "raw_knowledge", "learned_raw", "learned_raw@none"):
+        assert jobs[label]["target"] == jobs["raw"]["target"]
+
+
+def test_withheld_actions_keep_the_tick_count_and_are_not_noop(manifest, tmp_path):
+    jobs = forward_jobs(manifest, tmp_path, {"learned_native"}, horizons=[1],
+                        action_conditions=["true", "withheld"])
+    control, withheld = jobs["learned_native"], jobs["learned_native#withheld"]
+    assert "click 0 1" in control["prompt"] and "click 0 1" not in withheld["prompt"]
+    assert "1. " + C.WITHHELD_ACTION in withheld["prompt"]
+    assert withheld["prompt"].count("\n1. ") == 1 and "\n2. " not in withheld["prompt"]
+    assert "noop" not in withheld["prompt"].split("FUTURE ACTIONS")[1]
+    assert withheld["target"] == control["target"]
+    # Nothing was named, but the true action stays on the row as provenance.
+    assert withheld["supplied_actions"] is None and control["supplied_actions"] == ["click 0 1"]
+    assert withheld["future_actions"] == control["future_actions"] == ["click 0 1"]
+
+
+def test_replaced_actions_keep_the_true_target(manifest, tmp_path):
+    jobs = forward_jobs(manifest, tmp_path, {"learned_native"}, horizons=[1],
+                        action_conditions=["true", "replaced"],
+                        interventions={"actions": ACTION_EDITS})
+    control, replaced = jobs["learned_native"], jobs["learned_native#replaced"]
+    assert replaced["supplied_actions"] == ["left"] and control["supplied_actions"] == ["click 0 1"]
+    assert "\n1. left" in replaced["prompt"] and "click 0 1" not in replaced["prompt"]
+    # The measurement is action dependence, not counterfactual correctness.
+    assert replaced["target"] == control["target"]
+    assert replaced["target_frame_id"] == control["target_frame_id"]
+    assert replaced["future_actions"] == control["future_actions"] == ["click 0 1"]
+    # The predeclared stratum is attached to the control as well as the intervention.
+    assert replaced["action_sensitive"] is control["action_sensitive"] is True
+
+
+def test_perturbations_require_their_frozen_file_and_horizon(manifest, tmp_path):
+    with pytest.raises(ValueError, match="frozen intervention file"):
+        forward_jobs(manifest, tmp_path, {"learned_native"}, knowledge_variants=["coarse"])
+    with pytest.raises(ValueError, match="frozen intervention file"):
+        forward_jobs(manifest, tmp_path, {"learned_native"}, action_conditions=["replaced"])
+    with pytest.raises(ValueError, match="horizon 1 only"):
+        forward_jobs(manifest, tmp_path, {"learned_native"}, action_conditions=["replaced"],
+                     interventions={"actions": ACTION_EDITS})
+    tampered = {"games": {"toy": {"variants": {"coarse": {"text": "EDITED AFTER FREEZING",
+                                                          "sha256": C.digest("COARSE_RULES")}}}}}
+    with pytest.raises(ValueError, match="fails its own hash"):
+        forward_jobs(manifest, tmp_path, {"learned_native"}, horizons=[1],
+                     knowledge_variants=["coarse"], interventions={"knowledge": tampered})
+    foreign = copy.deepcopy(KNOWLEDGE_EDITS)
+    foreign["games"]["toy"]["full_sha256"] = C.digest("SOME OTHER ARTIFACT")
+    with pytest.raises(ValueError, match="another artifact"):
+        forward_jobs(manifest, tmp_path, {"learned_native"}, horizons=[1],
+                     knowledge_variants=["coarse"], interventions={"knowledge": foreign})
+
+
+def test_persistence_baselines_need_no_model_and_read_only_the_current_state(manifest, tmp_path):
+    jobs = forward_jobs(manifest, tmp_path, {"copy", "copy_native", "decoded_copy"}, horizons=[1])
+    native = jobs["copy_native"]
+    assert native["prompt"] == "" and native["target_space"] == "native"
+    assert native["preset_response"] == f"<next_state>{native['start']}</next_state>"
+    assert C.native_scores(native["preset_response"], native["target"])["exact"] == \
+           float(native["native_static"])
+    assert native["input_frame_ids"] == ["2"]  # the current frame, and nothing else
+    assert jobs["copy"]["preset_response"] == jobs["copy"]["start"]
+    # Decoding the current representation is a model call, but never a forecast: it sees
+    # no history and no actions, so it cannot predict anything the state does not show.
+    decoded = jobs["decoded_copy"]
+    assert decoded["answer_tag"] == "reconstruction" and "preset_response" not in decoded
+    assert "FUTURE ACTIONS" not in decoded["prompt"] and "click 0 1" not in decoded["prompt"]
+    assert '"past"' not in decoded["prompt"] and "KNOWN_RULES" not in decoded["prompt"]
+    assert decoded["target"] == jobs["copy"]["target"]
+
+
+def test_horizon_filter_removes_the_other_horizons(manifest, tmp_path):
+    jobs = list(E.study_jobs(manifest, cache_dir=tmp_path, forward_modes={"learned_native"},
+                             reconstruction_modes=set(), checkpoint_labels={"final"}, horizons=[1]))
+    assert {j["horizon"] for j in jobs} == {1}
+    with pytest.raises(ValueError, match="subset of the manifest"):
+        list(E.study_jobs(manifest, cache_dir=tmp_path, forward_modes={"learned_native"},
+                          reconstruction_modes=set(), checkpoint_labels={"final"}, horizons=[4]))
+
+
+def test_intervention_files_are_pinned_by_content(manifest, config, tmp_path):
+    path = tmp_path / "knowledge_variants.json"
+    C.write_json(path, KNOWLEDGE_EDITS)
+    config = {**config, "forward_modes": ["learned_native"], "reconstruction_modes": [],
+              "horizons": [1], "knowledge_variants": ["full", "coarse"],
+              "interventions": {"knowledge": str(path)}, "checkpoints": ["final"]}
+    out = tmp_path / "run"
+    E.prepare(manifest, out, config, check_sources=False)
+    protocol = C.read_json(out / "protocol.json")
+    assert protocol["config"]["interventions"]["knowledge"]["sha256"] == C.file_digest(path)
+    edited = copy.deepcopy(KNOWLEDGE_EDITS)
+    edited["games"]["toy"]["variants"]["coarse"] = {"text": "LATER", "sha256": C.digest("LATER")}
+    C.write_json(path, edited)
+    with pytest.raises(ValueError, match="different protocol"):
+        E.prepare(manifest, out, config, check_sources=False)
+
+
+def test_paired_comparison_pairs_across_conditions(manifest, tmp_path):
+    def row(mode, query, value, **extra):
+        return {"kind": "forward", "arm": "Plain", "mode": mode, "horizon": 1, "game": "toy",
+                "query_id": query, "user_id": f"u{query}", "changed": True,
+                "checkpoints": [{"label": "final"}], "target_grid_sha256": "t",
+                "metrics": {"exact": value}, **extra}
+    rows = [row("learned_native", "a", 1.0, action_sensitive=True),
+            row("learned_native", "b", 1.0, action_sensitive=False),
+            row("learned_native@none", "a", 0.0, action_sensitive=True),
+            row("learned_native@none", "b", 1.0, action_sensitive=False)]
+    result = R.paired_comparison(rows, "Plain", "learned_native@none", 1, "exact", ["toy"],
+                                 draws=8, control_mode="learned_native")
+    assert result["complete"] and result["delta"] == pytest.approx(-0.5)
+    assert result["comparison"] == "learned_native@none minus learned_native"
+    with pytest.raises(ValueError, match="its own control"):
+        R.paired_comparison(rows, "Plain", "learned_native", 1, "exact", ["toy"],
+                            control_mode="learned_native")
+    # A stratum restricts both sides to the same predeclared subset.
+    strat = R.paired_comparison(rows, "Plain", "learned_native@none", 1, "exact", ["toy"],
+                                draws=8, control_mode="learned_native", stratum="action_sensitive")
+    assert strat["complete"] and strat["delta"] == pytest.approx(-1.0)
+    # A query cannot be in the stratum on one side of the pair and out of it on the other.
+    rows[2]["action_sensitive"] = False
+    with pytest.raises(ValueError, match="differs between paired conditions"):
+        R.paired_comparison(rows, "Plain", "learned_native@none", 1, "exact", ["toy"],
+                            draws=8, control_mode="learned_native", stratum="action_sensitive")
+
+
+def test_context_k_slices_history_without_moving_the_problem(manifest, tmp_path):
+    full = forward_jobs(manifest, tmp_path, {"learned_raw"}, horizons=[1])["learned_raw"]
+    k0 = forward_jobs(manifest, tmp_path, {"learned_raw"}, horizons=[1], context_k=0)["learned_raw"]
+    # The current state, the future action and the target are the problem; only the
+    # history is removed, so a sliced condition stays paired with its control.
+    assert k0["start"] == full["start"] and k0["target"] == full["target"]
+    assert k0["target_frame_id"] == full["target_frame_id"]
+    assert k0["future_actions"] == full["future_actions"]
+    assert k0["past_actions"] == [] and full["past_actions"] == ["left"]
+    assert k0["context_k"] == 0 and full["context_k"] == 1
+    assert "current" in k0["prompt"] and "past" not in k0["prompt"]
+    assert "Action to next state" not in k0["prompt"]
+    assert k0["prompt"] != full["prompt"] and len(k0["prompt"]) < len(full["prompt"])
+    with pytest.raises(ValueError, match="exceeds the frozen history"):
+        forward_jobs(manifest, tmp_path, {"learned_raw"}, horizons=[1], context_k=9)

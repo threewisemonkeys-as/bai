@@ -43,7 +43,7 @@ from collections import Counter
 from pathlib import Path
 
 from invdyn_core import *  # noqa: F401,F403
-from invdyn_core import _REFLECTION, _clean_component, Image
+from invdyn_core import _P_EDITS, _REFLECTION, _clean_component, Image
 
 
 # ---------------------------------------------------------------------------
@@ -63,6 +63,7 @@ def build_data(args, rng):
     Returns (train, test, action_pool, context_k, whitelist, transitions, id_n)."""
     whitelist = set(filter(None, args.actions.split(","))) or None
     context_k = args.context_k
+    rec = bool(getattr(args, "recursive_p", False))  # attach episode runs
 
     def _collapse(trs):
         if not args.keep_obs_metadata:
@@ -72,6 +73,11 @@ def build_data(args, rng):
                 t.action = t.action.split()[0]
                 t.ctx_prev = [(s, a.split()[0]) for s, a in t.ctx_prev]
                 t.ctx_next = [(a.split()[0], s) for a, s in t.ctx_next]
+            collapsed = set()  # shared episode runs: collapse each once
+            for t in trs:
+                if t.episode is not None and id(t.episode) not in collapsed:
+                    collapsed.add(id(t.episode))
+                    t.episode.actions[:] = [a.split()[0] for a in t.episode.actions]
         return trs
 
     # ---- load transitions (+ optional context backfill) ----
@@ -81,14 +87,16 @@ def build_data(args, rng):
         if len(csrc) == len(run_dirs):
             transitions = []
             for tdir, sdir in zip(run_dirs, csrc):
-                tt = load_transitions([tdir], whitelist, context_k=context_k)
-                backfill_context_from_source(tt, [sdir], whitelist, context_k=context_k)
+                tt = load_transitions([tdir], whitelist, context_k=context_k, recursive=rec)
+                backfill_context_from_source(tt, [sdir], whitelist, context_k=context_k,
+                                             recursive=rec)
                 transitions.extend(tt)
         else:
-            transitions = load_transitions(run_dirs, whitelist, context_k=context_k)
-            backfill_context_from_source(transitions, csrc, whitelist, context_k=context_k)
+            transitions = load_transitions(run_dirs, whitelist, context_k=context_k, recursive=rec)
+            backfill_context_from_source(transitions, csrc, whitelist, context_k=context_k,
+                                         recursive=rec)
     else:
-        transitions = load_transitions(run_dirs, whitelist, context_k=context_k)
+        transitions = load_transitions(run_dirs, whitelist, context_k=context_k, recursive=rec)
     transitions = _collapse(transitions)
 
     # ---- train / test split (rex_pure branch: no val; train == scoring set) ----
@@ -99,14 +107,16 @@ def build_data(args, rng):
             if len(tcs) == len(test_dirs):
                 test_transitions = []
                 for tdir, sdir in zip(test_dirs, tcs):
-                    tt = load_transitions([tdir], whitelist, context_k=context_k)
-                    backfill_context_from_source(tt, [sdir], whitelist, context_k=context_k)
+                    tt = load_transitions([tdir], whitelist, context_k=context_k, recursive=rec)
+                    backfill_context_from_source(tt, [sdir], whitelist, context_k=context_k,
+                                             recursive=rec)
                     test_transitions.extend(tt)
             else:
-                test_transitions = load_transitions(test_dirs, whitelist, context_k=context_k)
-                backfill_context_from_source(test_transitions, tcs, whitelist, context_k=context_k)
+                test_transitions = load_transitions(test_dirs, whitelist, context_k=context_k, recursive=rec)
+                backfill_context_from_source(test_transitions, tcs, whitelist, context_k=context_k,
+                                         recursive=rec)
         else:
-            test_transitions = load_transitions(test_dirs, whitelist, context_k=context_k)
+            test_transitions = load_transitions(test_dirs, whitelist, context_k=context_k, recursive=rec)
         test_transitions = _collapse(test_transitions)
         action_pool = sorted({t.action for t in transitions} | {t.action for t in test_transitions})
         train_pool = list(transitions)
@@ -117,6 +127,25 @@ def build_data(args, rng):
         _, test_tr = balanced_split(test_pool, test_n, 10**9, rng)
         _, train_tr = balanced_split(train_pool, args.train_n, 10**9, rng)
         print(f"[cross-traj] train <- {args.run} | test <- {args.test_run}")
+    elif args.pin_train_file:
+        # The exact train set, named by row: {"train": [[episode, row], ...]}, and
+        # optionally "test" the same way. No shuffle, no balanced_split -- whoever
+        # wrote the file chose the rows (online_learning/sampler.py does).
+        action_pool = sorted({t.action for t in transitions})
+        by_src = {t.src: t for t in transitions}
+        pick = json.loads(Path(args.pin_train_file).read_text())
+
+        def resolve(keys):
+            missing = [k for k in keys if tuple(k) not in by_src]
+            if missing:
+                raise SystemExit(f"--pin-train-file names {len(missing)} row(s) that are not "
+                                 f"usable transitions of --run, e.g. {missing[:3]}")
+            return [by_src[tuple(k)] for k in keys]
+
+        train_tr = resolve(pick["train"])
+        test_tr = resolve(pick.get("test", []))
+        print(f"[pin-train-file] train={len(train_tr)} test={len(test_tr)} "
+              f"from {args.pin_train_file}")
     else:
         action_pool = sorted({t.action for t in transitions})
         pin_idx = sorted({int(x) for x in args.pin_train_idx.split(",") if x.strip()})
@@ -154,6 +183,10 @@ def build_data(args, rng):
         avg_prev = sum(len(t.ctx_prev) for t in transitions) / len(transitions)
         avg_next = sum(len(t.ctx_next) for t in transitions) / len(transitions)
         print(f"temporal window K={context_k} | avg ctx_prev={avg_prev:.1f} avg ctx_next={avg_next:.1f}")
+    if rec:
+        runs = {id(t.episode): len(t.episode.frames) for t in transitions}
+        print(f"recursive P | {len(runs)} episode runs, {sum(runs.values())} frames, "
+              f"longest {max(runs.values())}")
     print(f"train action balance: {dict(Counter(t['tr'].action.split()[0] for t in train))}")
     print(f"test action balance: {dict(Counter(t['tr'].action for t in test))}")
     print(f"action pool ({len(action_pool)}): {action_pool}")
@@ -162,10 +195,13 @@ def build_data(args, rng):
     return train, test, action_pool, context_k, whitelist, transitions, id_n
 
 
-def _gate_inputs(train, perception_history):
+def _gate_inputs(train, perception_history, recursive=None):
     """What the constant-output gate perceives: every train X_t, then every X_t+1. With
     perception_history 1 these are the bare frames, exactly as before the flag existed;
-    otherwise the histories P sees for them."""
+    otherwise the histories P sees for them. Under a recursive P, the train transitions
+    themselves (the gate reads their states S_t, S_t+1 off the episode scan)."""
+    if recursive is not None:
+        return [inst["tr"] for inst in train]
     if perception_history == 1:
         return [inst["tr"].x_t for inst in train] + [inst["tr"].x_t1 for inst in train]
     pairs = [center_histories(inst["tr"], perception_history) for inst in train]
@@ -228,7 +264,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="also report the DQ8GC-specific single-cell GOOD_P ceiling")
     ap.add_argument("--pin-train-idx", default="",
                     help="comma-separated ORIGINAL transition indices forced into train")
+    ap.add_argument("--pin-train-file", default="",
+                    help="JSON {'train': [[episode, row], ...], 'test': [...]}: exactly "
+                         "these rows, in this order, by their (episode dir, CSV row) -- "
+                         "not glob-order positions. Replaces the split entirely")
     ap.add_argument("--image-mode", action="store_true")
+    ap.add_argument("--image-window", type=int, default=None,
+                    help="with --image-mode and --context-k > 0: attach an image only "
+                         "for the centre pair and this many window states either side "
+                         "(0 = X_t and X_t+1 alone). Default: every state in the window, "
+                         "which is what a rendered grid could afford; a real frame per "
+                         "state exceeds the per-request image limit")
     ap.add_argument("--cell-px", type=int, default=8)
     ap.add_argument("--f-image", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
@@ -286,6 +332,12 @@ def build_parser() -> argparse.ArgumentParser:
                          "one-round-stale pool (batched Thompson) and cuts wall-clock ~B x "
                          "at the same node budget; each in-flight eval opens its own "
                          "--concurrency fan-out, so keep B*concurrency within provider limits")
+    ap.add_argument("--p-edits", action=argparse.BooleanOptionalAction, default=True,
+                    help="the perception proposer replies with a unified diff against the "
+                         "parent module (or, for a sweeping change, the whole module) "
+                         "instead of rewriting it in full; a patch that does not apply gets "
+                         "one repair call. Default since 2026-09-28; --no-p-edits restores "
+                         "the full rewrite that every earlier run used")
     ap.add_argument("--rex-c", type=float, default=5.0,
                     help="REx prior strength C: low=explore, high=exploit. [5,10] validated.")
     ap.add_argument("--composite", choices=["additive", "min", "softmin"], default="additive")
@@ -315,6 +367,19 @@ def build_parser() -> argparse.ArgumentParser:
                          "state in the --context-k window is perceived with up to N-1 states "
                          "before it from the same window, oldest first (never a later one); "
                          "the proposer is told so. Needs --context-k >= 1")
+    ap.add_argument("--recursive-p", action="store_true",
+                    help="learn a RECURSIVE perception perceive(prev, observation) -> str, "
+                         "applied along each episode from prev=\"\": its output is both the "
+                         "state features F reads and P's only memory. P never sees actions. "
+                         "Replaces the window: needs --context-k 0, --perception-history 1 "
+                         "and an FD scorer other than exact. A seed written for "
+                         "perceive(observation_history) is wrapped to ignore prev")
+    ap.add_argument("--state-cap", type=int, default=3000,
+                    help="with --recursive-p: most characters one state may have; a longer "
+                         "output is a perception error, never a silent truncation")
+    ap.add_argument("--burn-in", type=int, default=None,
+                    help="with --recursive-p: start each state's recursion this many steps "
+                         "before X_t instead of at the episode run's first frame")
     ap.add_argument("--analyze-mode", choices=["combined", "per-mistake"], default="combined")
     ap.add_argument("--log-reflection", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--resume", action="store_true",
@@ -330,8 +395,15 @@ def validate_args(parser, args) -> None:
     dataset on disk (tests/test_ablation_flags.py) -- these are the guards that stop an
     ablation arm from being launched in a configuration that silently means something
     other than what its name says."""
-    if args.id_set_loss and (args.image_mode or args.f_image):
-        parser.error("--id-set-loss does not support --image-mode/--f-image")
+    # Mirrors InvDynAdapter's own guard, which rejects f_image only: --f-image changes
+    # what F is SCORED on (it reads pixels instead of P's features, so the ID number is
+    # no longer a measurement of P), while --image-mode only changes what the PROPOSER
+    # is shown. The set-mode image baseline is predict_action_set_img, so the raw-frame
+    # row is scored by the same id_set_metrics as every other row.
+    if args.id_set_loss and args.f_image:
+        parser.error("--id-set-loss does not support --f-image")
+    if args.image_window is not None and not args.image_mode:
+        parser.error("--image-window only applies with --image-mode")
     if args.credited_scoring and args.f_image:
         parser.error("--credited-scoring does not support --f-image")
     if args.composite in ("min", "softmin") and args.credited_scoring:
@@ -350,6 +422,20 @@ def validate_args(parser, args) -> None:
     if args.perception_history > 1 and args.context_k < 1:
         parser.error("--perception-history > 1 takes its history from the temporal "
                      "window; add --context-k >= 1")
+    if args.recursive_p:
+        if args.context_k != 0:
+            parser.error("--recursive-p replaces the temporal window; add --context-k 0")
+        if args.perception_history != 1:
+            parser.error("--recursive-p replaces --perception-history; leave it at 1")
+        if args.fd_scorer == "exact":
+            parser.error("--recursive-p with --fd-scorer exact pays for carried memory; "
+                         "use --fd-scorer textdiff|judge|none")
+        if args.state_cap < 1:
+            parser.error("--state-cap must be >= 1")
+        if args.burn_in is not None and args.burn_in < 0:
+            parser.error("--burn-in must be >= 0")
+    elif args.burn_in is not None or args.state_cap != 3000:
+        parser.error("--state-cap/--burn-in only apply with --recursive-p")
     if args.cfd_test and not args.contrastive_fd:
         parser.error("--cfd-test scores the contrastive term; add --contrastive-fd")
     if args.no_perception and args.no_beliefs:
@@ -407,14 +493,31 @@ def main():
      id_n) = build_data(args, rng)
 
     # Scope the proposer's OBSERVATION SCHEMA to the format of the loaded frames (autumn vs
-    # ARC) so the other env's palette never leaks into the proposed perception code.
+    # ARC vs the craftax encodings) so the other env's palette never leaks into the
+    # proposed perception code.
     env_name = infer_env_name(transitions)
+    # ...and the action space F is told about. Autumn's six verbs are the default; a
+    # craftax run must be given its own, or every prompt describes the wrong game.
+    if (env_name or "").startswith("craftax") or env_name == "hexgrid":
+        set_default_knowledge(default_knowledge_for(
+            env_name, [a for a in args.actions.split(",") if a.strip()]))
+        print(f"[env] {env_name}: DEFAULT KNOWLEDGE = the run's {len(whitelist)} actions")
 
     if args.no_perception:  # validate_args already rejected a conflicting --start-perception
         args.start_perception = str(Path(__file__).resolve().parent / "identity_perception.py")
         print(f"[no-perception] ABLATION: P frozen to identity ({args.start_perception}); "
               "prompts show the raw grid and only world_knowledge is learned")
     seed_code = Path(args.start_perception).read_text() if args.start_perception else ""
+    recursive = (Recursive(state_cap=args.state_cap, burn_in=args.burn_in)
+                 if args.recursive_p else None)
+    if recursive is not None:
+        wrapped = wrap_memoryless_seed(seed_code)
+        if wrapped != seed_code:
+            print("[recursive-p] seed perception takes one observation list: wrapped as "
+                  "perceive(prev, observation) that ignores prev (no memory yet)")
+        seed_code = wrapped
+        print(f"[recursive-p] state cap {recursive.state_cap} chars | burn-in "
+              f"{recursive.burn_in if recursive.burn_in is not None else 'none (whole run)'}")
     if args.start_perception and not args.no_perception:
         print(f"[warm-start] seed perception <- {args.start_perception}")
     seed_beliefs = Path(args.start_beliefs).read_text() if args.start_beliefs else ""
@@ -445,7 +548,10 @@ def main():
     # (they cost test-set F calls but never change across a resume of the same split).
     chance = 1.0 / args.k_choices
     baselines_path = outd / "resume_baselines.json"
-    if args.resume and baselines_path.exists():
+    if not test:
+        raw_acc = start_acc = good_acc = None
+        print("[test baselines] no test split -- skipped")
+    elif args.resume and baselines_path.exists():
         b = json.loads(baselines_path.read_text())
         raw_acc, start_acc, good_acc = b["raw_acc"], b["start_acc"], b.get("good_acc")
         print("[resume] reloaded test baselines (skipped recompute)")
@@ -459,18 +565,19 @@ def main():
             task_cfg, seed_code, "", test, context_k=context_k,
             id_set_loss=args.id_set_loss, id_eps=args.id_eps, id_n_actions=id_n,
             credited_scoring=args.credited_scoring,
-            perception_history=args.perception_history))
+            perception_history=args.perception_history, recursive=recursive))
         good_acc = None
         if args.good_baseline:
             good_acc, _ = run_async(eval_on(
                 task_cfg, GOOD_P, "", test, context_k=context_k,
                 id_set_loss=args.id_set_loss, id_eps=args.id_eps, id_n_actions=id_n,
                 credited_scoring=args.credited_scoring,
-                perception_history=args.perception_history))
+                perception_history=args.perception_history, recursive=recursive))
         baselines_path.write_text(json.dumps(
             {"raw_acc": raw_acc, "start_acc": start_acc, "good_acc": good_acc}))
-    print(f"[test baselines] random={chance:.2f} | start-P={start_acc:.2f} | raw-frame={raw_acc:.2f}"
-          + (f" | single-cell GOOD_P={good_acc:.2f}" if good_acc is not None else "") + "\n")
+    if test:
+        print(f"[test baselines] random={chance:.2f} | start-P={start_acc:.2f} | raw-frame={raw_acc:.2f}"
+              + (f" | single-cell GOOD_P={good_acc:.2f}" if good_acc is not None else "") + "\n")
 
     # ---- REx-pure optimization ----
     run_ctx = ThreadScopedCtx(iteration=None)
@@ -478,13 +585,13 @@ def main():
     adapter = InvDynAdapter(
         task_cfg, action_pool,
         analysis_cfg=analysis_cfg, concurrency=args.concurrency,
-        image_mode=args.image_mode, cell=args.cell_px,
+        image_mode=args.image_mode, image_window=args.image_window, cell=args.cell_px,
         fd_scorer=args.fd_scorer, fd_weight=args.fd_weight, fd_reflect=args.fd_reflect,
         analyze_mistakes=args.analyze_mistakes, analyze_mode=args.analyze_mode,
         pred_log_path=run_dir / "predictions.jsonl",
         analysis_log_path=(run_dir / "analysis_calls.jsonl" if args.analyze_mistakes else None),
         run_ctx=run_ctx, context_k=context_k, reuse_traces=True, f_image=args.f_image,
-        gate_train_x=_gate_inputs(train, args.perception_history),
+        gate_train_x=_gate_inputs(train, args.perception_history, recursive),
         id_set_loss=args.id_set_loss, id_eps=args.id_eps, id_n_actions=id_n,
         credited_scoring=args.credited_scoring, composite=args.composite,
         softmin_tau=args.softmin_tau,
@@ -495,9 +602,17 @@ def main():
         reflect_raw_prefix=args.reflect_raw_prefix,
         image_cls=Image,
         perception_history=args.perception_history,
+        recursive=recursive,
     )
     templates = build_reflection_templates(env_name, no_id=args.no_id,
-                                           perception_history=args.perception_history)
+                                           perception_history=args.perception_history,
+                                           recursive=recursive,
+                                           contrastive_fd=args.contrastive_fd,
+                                           cfd_raw_targets=args.cfd_raw_targets,
+                                           fd_scorer=(args.fd_scorer if args.fd_weight > 0
+                                                      else "none"),
+                                           composite=args.composite,
+                                           p_edits=args.p_edits)
     selector = RExPureCandidateSelector(c=args.rex_c, rng=random.Random(args.seed + 7331))
     if args.no_perception:
         module_selector = SingleComponentSelector("world_knowledge")
@@ -519,6 +634,7 @@ def main():
         max_nodes=args.max_nodes, run_dir=run_dir,
         log_prefix="rexpure", resume=args.resume,
         propose_batch=args.propose_batch,
+        p_edits=args.p_edits,
     )
     secs = time.perf_counter() - t0
 
@@ -529,17 +645,19 @@ def main():
           f"candidates explored = {result['num_candidates']} | "
           f"nodes explored = {result['nodes_explored']} | iterations = {result['iterations']}")
 
-    test_acc, _ = run_async(eval_on(
-        task_cfg, best_code, best_beliefs, test,
-        log_path=outd / f"test_trace_rexpure_seed{args.seed}.json", context_k=context_k,
-        id_set_loss=args.id_set_loss, id_eps=args.id_eps, id_n_actions=id_n,
-        credited_scoring=args.credited_scoring,
-        perception_history=args.perception_history))
+    test_acc = None
+    if test:
+        test_acc, _ = run_async(eval_on(
+            task_cfg, best_code, best_beliefs, test,
+            log_path=outd / f"test_trace_rexpure_seed{args.seed}.json", context_k=context_k,
+            id_set_loss=args.id_set_loss, id_eps=args.id_eps, id_n_actions=id_n,
+            credited_scoring=args.credited_scoring,
+            perception_history=args.perception_history, recursive=recursive))
+        print(f"[rexpure] CLEAN test acc (inverse) = {test_acc:.2f}")
     cost = adapter.total_cost + _REFLECTION["cost"]
-    print(f"[rexpure] CLEAN test acc (inverse) = {test_acc:.2f}")
 
     cfd_test = None
-    if args.cfd_test:
+    if args.cfd_test and test:
         # Held-out cFD for the SHIPPED candidate, in both target renderings. Decoys are
         # baked here (not in build_data) so the split itself is untouched -- every arm
         # sees the identical train/test transitions whether or not this flag is on.
@@ -552,19 +670,19 @@ def main():
                 task_cfg, best_code, best_beliefs, test, concurrency=args.concurrency,
                 context_k=context_k, raw_targets=raw,
                 log_path=outd / f"test_trace_cfd_{mode}_rexpure_seed{args.seed}.json",
-                perception_history=args.perception_history))
+                perception_history=args.perception_history, recursive=recursive))
             cfd_test[mode] = s
             cost += c
             print(f"[rexpure] CLEAN held-out cFD [{mode} targets] = {s:.2f} "
                   f"(chance {cfd_test['chance']:.2f})")
 
     fd_test = None
-    if args.fd_scorer != "none":
+    if args.fd_scorer != "none" and test:
         fd_test, fd_cost = run_async(eval_fd_on(
             task_cfg, best_code, best_beliefs, test, args.fd_scorer, args.concurrency,
             context_k=context_k, log_path=outd / f"test_trace_fd_rexpure_seed{args.seed}.json",
             credited_scoring=args.credited_scoring,
-            perception_history=args.perception_history))
+            perception_history=args.perception_history, recursive=recursive))
         cost += fd_cost
         print(f"[rexpure] CLEAN test FD[{args.fd_scorer}] = {fd_test:.2f}")
 
@@ -588,14 +706,24 @@ def main():
         # downstream consumers (planning evals) read this to call the shipped P the way
         # it was trained; absent in runs that predate the flag, which all used 1
         "perception_history": args.perception_history,
+        # a recursive P is called perceive(prev, observation) along the episode; a
+        # consumer that calls it on single frames would get a TypeError
+        "recursive_p": (None if recursive is None else {
+            "state_cap": recursive.state_cap, "burn_in": recursive.burn_in}),
         "best_train_score": result["best_train_score"],
         "num_candidates": result["num_candidates"],
         "nodes_explored": result["nodes_explored"],
         "inverse_trace": f"test_trace_rexpure_seed{args.seed}.json",
         "forward_trace": (f"test_trace_fd_rexpure_seed{args.seed}.json" if fd_test is not None else None),
         "id_metric": "set" if args.id_set_loss else "exact-match",
+        # how P's proposals came back; absent in runs that predate --p-edits (full rewrites)
+        "p_edits": ({"diff": _P_EDITS["diff"], "full": _P_EDITS["full"],
+                     "repair_calls": _P_EDITS["repair"], "failed": _P_EDITS["failed"]}
+                    if args.p_edits else None),
+        # What the run cost, so a caller need not parse the log for it.
+        "cost_usd": {"f": adapter.total_cost, "reflection": _REFLECTION["cost"]},
     }
-    if args.id_set_loss:
+    if args.id_set_loss and test:
         trace = json.loads((outd / f"test_trace_rexpure_seed{args.seed}.json").read_text())
         summary["inverse_set"] = {
             "eps": args.id_eps, "n_actions": id_n, "hit_rate": trace["hit_rate"],
@@ -605,7 +733,7 @@ def main():
         print(f"[rexpure] ID-set: hit_rate={trace['hit_rate']:.2f} "
               f"mean_set_size={trace['mean_set_size']:.2f} mean_loss={trace['mean_loss']:.3f} "
               f"strict={trace['strict_singleton_accuracy']:.2f}")
-    if args.credited_scoring:
+    if args.credited_scoring and test:
         inv_trace = json.loads((outd / f"test_trace_rexpure_seed{args.seed}.json").read_text())
         summary["credited"] = {
             "credited_id_acc": inv_trace.get("credited_id_acc"),
@@ -624,9 +752,12 @@ def main():
     if acs["calls"]:
         print(f"[rexpure] diagnosis calls={acs['calls']} served from memo={acs['hits']} "
               f"({100 * acs['hits'] / acs['calls']:.0f}% of re-selected parents)")
+    if args.p_edits:
+        print(f"[rexpure] p-edits: diff={_P_EDITS['diff']} full={_P_EDITS['full']} "
+              f"repair calls={_P_EDITS['repair']} failed={_P_EDITS['failed']}")
     hs = llm_hedge_stats()
     print(f"[rexpure] LLM requests={hs['calls']} hedged={hs['hedged']} hedge_wins={hs['hedge_wins']} "
-          f"retries={hs['retries']} (timeout={os.environ.get('LLM_TIMEOUT_S')}s, "
+          f"retries={hs['retries']} timeouts={hs['timeouts']} (timeout={os.environ.get('LLM_TIMEOUT_S')}s, "
           f"hedge_delay={os.environ.get('LLM_HEDGE_DELAY_S')}s)")
 
     tag = f"rexpure_seed{args.seed}"
@@ -637,8 +768,10 @@ def main():
     print("\n=== REx-pure (clean test) ===")
     print(f"task_lm(F)={args.task_model}  reflection_lm={args.reflection_model}  seed={args.seed}")
     print(f"{'method':<34} {'test_acc':>8} {'cost($)':>9} {'time(s)':>8}")
-    print(f"{'raw-frame ref':<34} {raw_acc:>8.2f} {'-':>9} {'-':>8}")
-    print(f"{'REx-pure (standalone)':<34} {test_acc:>8.2f} {cost:>9.4f} {secs:>8.0f}")
+    if raw_acc is not None:
+        print(f"{'raw-frame ref':<34} {raw_acc:>8.2f} {'-':>9} {'-':>8}")
+    print(f"{'REx-pure (standalone)':<34} {test_acc if test_acc is not None else float('nan'):>8.2f} "
+          f"{cost:>9.4f} {secs:>8.0f}")
 
 
 if __name__ == "__main__":

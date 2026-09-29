@@ -23,9 +23,53 @@ from probing_common import (
 from probing_formats import DEFAULT_FORMAT, GridContract, get_format
 from probing_manifest import verify_manifest
 
-FORWARD_MODES = {"learned_raw", "learned_native", "raw", "lossless", "copy"}
+FORWARD_MODES = {"learned_raw", "learned_native", "raw", "lossless", "copy",
+                 "raw_knowledge", "copy_native", "decoded_copy"}
 RECONSTRUCTION_MODES = {"learned", "raw", "lossless", "constant", "hash", "shuffled",
                         "lossless_inverse", "train_mode"}
+# Forward modes needing a saved artifact: for P's outputs, for its dynamics text, or both.
+# `raw_knowledge` is the raw-history-plus-learned-dynamics cell of the removal factorial,
+# so it takes K from the artifact while its states and examples stay raw grids.
+ARTIFACT_FORWARD_MODES = {"learned_raw", "learned_native", "raw_knowledge",
+                          "copy_native", "decoded_copy"}
+# Forward modes whose prompt carries a dynamics text, so a knowledge variant applies.
+KNOWLEDGE_FORWARD_MODES = {"learned_raw", "learned_native", "raw_knowledge"}
+# Forward modes predicting in P's own language rather than the raw grid.
+NATIVE_FORWARD_MODES = {"learned_native", "copy_native"}
+# Forward modes answered deterministically, without a model call.
+PRESET_FORWARD_MODES = {"copy", "copy_native"}
+# Forward modes reading P's outputs rather than the raw grid.
+PERCEIVED_MODES = {"learned", "learned_raw", "learned_native", "shuffled",
+                   "copy_native", "decoded_copy"}
+KNOWLEDGE_VARIANTS_WITHOUT_TEXT = {"full", "none"}
+ACTION_CONDITIONS = {"true", "withheld", "replaced"}
+
+
+def mode_label(mode: str, variant: str, condition: str) -> str:
+    """The reported condition name. An unperturbed cell keeps its plain mode name, so a
+    control row is directly comparable with the runs that predate these conditions."""
+    return mode + ("" if variant == "full" else f"@{variant}") + \
+        ("" if condition == "true" else f"#{condition}")
+
+
+def normalize_intervention(name: str, data: dict) -> dict:
+    """Accept a frozen intervention file keyed either at the top level or under a section."""
+    if name == "knowledge":
+        games = data.get("games", data)
+        if not all(isinstance(v, dict) and "variants" in v for v in games.values()):
+            raise ValueError("knowledge interventions need a variants map per game")
+        return {**data, "games": games}
+    if name == "actions":
+        windows = data.get("windows") or {k: v for k, v in data.items()
+                                          if isinstance(v, dict) and "replaced_action" in v}
+        if not windows:
+            raise ValueError("action interventions need a per-window replacement map")
+        missing = [k for k, v in windows.items()
+                   if not {"true_action", "replaced_action", "sensitive_any"} <= set(v)]
+        if missing:
+            raise ValueError(f"action intervention entries are incomplete: {missing[:3]}")
+        return {**data, "windows": windows}
+    raise ValueError(f"unknown intervention family {name!r}")
 
 
 def artifact_groups(run: dict, labels: set[str], *, reconstruction=False):
@@ -45,9 +89,27 @@ def artifact_groups(run: dict, labels: set[str], *, reconstruction=False):
 def study_jobs(manifest: dict, *, cache_dir: Path, forward_modes: set[str],
                reconstruction_modes: set[str], checkpoint_labels: set[str],
                examples: int | None = None, arms: set[str] | None = None,
-               grid_format: str | None = None):
+               grid_format: str | None = None, horizons: list[int] | None = None,
+               knowledge_variants: list[str] | None = None,
+               action_conditions: list[str] | None = None,
+               interventions: dict | None = None, context_k: int | None = None):
     if forward_modes - FORWARD_MODES or reconstruction_modes - RECONSTRUCTION_MODES:
         raise ValueError("unknown probe mode")
+    horizons = list(manifest["config"]["horizons"]) if horizons is None else list(horizons)
+    if set(horizons) - set(manifest["config"]["horizons"]) or not horizons:
+        raise ValueError("horizons must be a nonempty subset of the manifest's horizons")
+    knowledge_variants = list(knowledge_variants or ["full"])
+    action_conditions = list(action_conditions or ["true"])
+    if set(action_conditions) - ACTION_CONDITIONS:
+        raise ValueError("unknown action condition")
+    interventions = interventions or {}
+    edited = [v for v in knowledge_variants if v not in KNOWLEDGE_VARIANTS_WITHOUT_TEXT]
+    if edited and "knowledge" not in interventions:
+        raise ValueError(f"knowledge variants {edited} need a frozen intervention file")
+    if "replaced" in action_conditions and "actions" not in interventions:
+        raise ValueError("the replaced-action condition needs a frozen intervention file")
+    if "replaced" in action_conditions and horizons != [1]:
+        raise ValueError("replaced actions are defined at horizon 1 only")
     for game, dataset in sorted(manifest["games"].items()):
         print(f"[{game}] preparing probe prompts and representation controls", flush=True)
         frames = dataset["frames"]
@@ -79,17 +141,50 @@ def study_jobs(manifest: dict, *, cache_dir: Path, forward_modes: set[str],
             return representations[key]
 
         def rendered(mode, artifact=None):
-            if mode in {"learned", "learned_raw", "learned_native", "shuffled"}:
+            if mode in PERCEIVED_MODES:
                 return outputs(artifact)
-            fn = {"raw": lambda x: x, "copy": lambda x: x,
+            fn = {"raw": lambda x: x, "copy": lambda x: x, "raw_knowledge": lambda x: x,
                   "lossless": lossless_encoding, "lossless_inverse": lossless_encoding,
                   "constant": lambda x: "(constant)", "hash": lambda x: digest(x),
                   "train_mode": lambda x: "(constant)"}[mode]
             return {fid: {"output": fn(frames[fid]["grid"]), "error": None} for fid in required}
 
-        def metadata(mode, run=None, group=None):
+        def knowledge_for(artifact, variant):
+            """The dynamics text this condition supplies, and the identity of that text.
+
+            `none` writes the prompt's existing `(empty)` marker rather than deleting the
+            section, so removing K leaves the prompt structurally unchanged.
+            """
+            if artifact is None or variant == "none":
+                return "", None
+            if variant == "full":
+                return artifact["knowledge"], artifact["knowledge_sha256"]
+            edits = interventions["knowledge"]["games"][game]
+            entry = edits["variants"][variant]
+            if digest(entry["text"]) != entry["sha256"]:
+                raise ValueError(f"{game}/{variant}: frozen knowledge variant fails its own hash")
+            authored_against = entry.get("full_sha256", edits.get("full_sha256"))
+            if authored_against not in (None, artifact["knowledge_sha256"]):
+                raise ValueError(f"{game}/{variant}: variant was authored against another artifact")
+            return entry["text"], entry["sha256"]
+
+        def actions_for(window, h, condition):
+            """Supplied future actions. Targets stay the true ones in every condition."""
+            true = window["future_actions"][:h]
+            if condition != "replaced":
+                return true, None
+            entry = interventions["actions"]["windows"][window["id"]]
+            if entry["true_action"] != true[0]:
+                raise ValueError(f"{game}: perturbation file disagrees on the true action")
+            if entry["replaced_action"] == true[0]:
+                raise ValueError(f"{game}: replacement action equals the true action")
+            return [entry["replaced_action"], *true[1:]], entry
+
+        def metadata(mode, run=None, group=None, *, variant="full", condition="true"):
             return {"game": game, "arm": run["arm"] if run else "baseline",
-                    "mode": mode, "training_seed": run["seed"] if run else None,
+                    "mode": mode_label(mode, variant, condition), "base_mode": mode,
+                    "knowledge_variant": variant, "action_condition": condition,
+                    "training_seed": run["seed"] if run else None,
                     "checkpoints": group["checkpoints"] if group else [{"label": mode}],
                     "perception_sha256": group["artifact"]["perception_sha256"] if group else None,
                     "knowledge_sha256": group["artifact"]["knowledge_sha256"] if group else None,
@@ -107,32 +202,67 @@ def study_jobs(manifest: dict, *, cache_dir: Path, forward_modes: set[str],
                 errors.append("empty perception output")
             return sorted(set(errors))
 
-        def forward(mode, run=None, group=None):
+        def forward(mode, run=None, group=None, variant="full", condition="true"):
             artifact = group["artifact"] if group else None
             values = rendered(mode, artifact)
-            native = mode == "learned_native"
+            native = mode in NATIVE_FORWARD_MODES
             demos = [] if native else [(values[f]["output"], frames[f]["grid"]) for f in demo_ids]
+            knowledge, knowledge_id = knowledge_for(artifact, variant)
             for window in dataset["windows"]:
-                ctx = window["context_frame_ids"]
-                for h in manifest["config"]["horizons"]:
+                # A shorter history keeps the final k+1 states and the k actions between
+                # them. The current state, the future actions and the target never move,
+                # so a sliced condition stays paired with its full-history control.
+                ctx, past = window["context_frame_ids"], window["past_actions"]
+                if context_k is not None:
+                    if context_k > len(past):
+                        raise ValueError(f"context_k={context_k} exceeds the frozen history")
+                    ctx = ctx[len(ctx) - context_k - 1:]
+                    past = past[len(past) - context_k:] if context_k else []
+                supplied, perturbation = actions_for(window, max(horizons), condition)
+                # The sensitivity label is attached under every action condition, so the
+                # predeclared stratum is shared by an intervention and its control.
+                record = (interventions["actions"]["windows"].get(window["id"])
+                          if "actions" in interventions else None)
+                for h in horizons:
                     target_id = window["future_frame_ids"][h - 1]
-                    input_ids = ctx + ([] if native else demo_ids)
+                    # A persistence baseline reads only the current state; a decoded one
+                    # also reads the decoding examples. Neither sees the history.
+                    if mode == "decoded_copy":
+                        input_ids = [ctx[-1], *demo_ids]
+                    elif mode == "copy_native":
+                        input_ids = [ctx[-1]]
+                    else:
+                        input_ids = ctx + ([] if native else demo_ids)
                     used = input_ids + ([target_id] if native else [])
                     errors = errors_for(values, used)
-                    prompt = "" if mode == "copy" else forward_prompt(
-                        [values[f]["output"] for f in ctx], window["past_actions"],
-                        window["future_actions"][:h], artifact["knowledge"] if artifact else "",
-                        demos, native=native, contract=None if native else contract)
-                    job = {**metadata(mode, run, group), "kind": "forward", "horizon": h,
+                    if mode in PRESET_FORWARD_MODES:
+                        prompt = ""
+                    elif mode == "decoded_copy":
+                        prompt = reconstruction_prompt(values[ctx[-1]]["output"], demos, contract)
+                    else:
+                        prompt = forward_prompt(
+                            [values[f]["output"] for f in ctx], past,
+                            supplied[:h], knowledge, demos, native=native,
+                            contract=None if native else contract,
+                            action_mode="withheld" if condition == "withheld" else "true")
+                    job = {**metadata(mode, run, group, variant=variant, condition=condition),
+                        "kind": "forward", "horizon": h,
                         "query_id": window["id"], "user_id": window["user_id"],
                         "drive_id": window["drive_id"], "row_index": window["row_index"],
                         "target_space": "native" if native else "raw",
                         "target": values[target_id]["output"] if native else frames[target_id]["grid"],
                         "start": values[ctx[-1]]["output"] if native else frames[ctx[-1]]["grid"],
                         "prompt": prompt, "representation_errors": errors,
+                        "answer_tag": "reconstruction" if mode == "decoded_copy" else "next_state",
                         "example_frame_ids": [] if native else demo_ids,
                         "input_frame_ids": input_ids, "target_frame_id": target_id,
-                        "past_actions": window["past_actions"], "future_actions": window["future_actions"][:h],
+                        "past_actions": past, "context_k": len(past),
+                        "future_actions": window["future_actions"][:h],
+                        # What the prompt actually named; nothing, when identities are withheld.
+                        "supplied_actions": None if condition == "withheld" else supplied[:h],
+                        "knowledge_variant_sha256": knowledge_id,
+                        "action_perturbation": perturbation,
+                        "action_sensitive": record["sensitive_any"] if record else None,
                         "changed": window["changed"][str(h)],
                         "seen_in_train": window["target_seen_in_train"][str(h)],
                         "context_seen_in_train": window["context_seen_in_train"],
@@ -140,6 +270,8 @@ def study_jobs(manifest: dict, *, cache_dir: Path, forward_modes: set[str],
                         "native_static": values[ctx[-1]]["output"] == values[target_id]["output"] if native else None}
                     if mode == "copy":
                         job["preset_response"] = preset(frames[ctx[-1]]["grid"])
+                    elif mode == "copy_native":
+                        job["preset_response"] = f"<next_state>{values[ctx[-1]]['output']}</next_state>"
                     yield job
 
         def reconstruct(mode, run=None, group=None):
@@ -183,7 +315,7 @@ def study_jobs(manifest: dict, *, cache_dir: Path, forward_modes: set[str],
                     job["prompt"] = ""
                 yield job
 
-        for mode in sorted(forward_modes - {"learned_raw", "learned_native"}):
+        for mode in sorted(forward_modes - ARTIFACT_FORWARD_MODES):
             yield from forward(mode)
         for mode in sorted(reconstruction_modes - {"learned", "shuffled"}):
             yield from reconstruct(mode)
@@ -191,8 +323,14 @@ def study_jobs(manifest: dict, *, cache_dir: Path, forward_modes: set[str],
             if arms and run["arm"] not in arms:
                 continue
             for group in artifact_groups(run, checkpoint_labels):
-                for mode in sorted(forward_modes & {"learned_raw", "learned_native"}):
-                    yield from forward(mode, run, group)
+                for mode in sorted(forward_modes & ARTIFACT_FORWARD_MODES):
+                    # Conditions apply only where they mean something: a deterministic
+                    # persistence baseline has no dynamics text and ignores the actions.
+                    variants = knowledge_variants if mode in KNOWLEDGE_FORWARD_MODES else ["full"]
+                    conditions = action_conditions if mode in KNOWLEDGE_FORWARD_MODES else ["true"]
+                    for variant in variants:
+                        for condition in conditions:
+                            yield from forward(mode, run, group, variant, condition)
             for group in artifact_groups(run, checkpoint_labels, reconstruction=True):
                 for mode in sorted(reconstruction_modes & {"learned", "shuffled"}):
                     yield from reconstruct(mode, run, group)
@@ -218,7 +356,19 @@ def prepare(manifest: dict, out: Path, config: dict, *, check_sources=True) -> d
     grid_format = config.get("grid_format", DEFAULT_FORMAT)
     if grid_format is not None:
         get_format(grid_format)
-    config = {**config, "grid_format": grid_format}
+    # Frozen interventions are pinned by content: the protocol records each file's digest,
+    # so an edited condition cannot pass itself off as the one a run was prepared against.
+    interventions, pinned = {}, {}
+    for name, path in sorted((config.get("interventions") or {}).items()):
+        path = Path(path)
+        interventions[name] = normalize_intervention(name, read_json(path))
+        pinned[name] = {"path": str(path), "sha256": file_digest(path)}
+    config = {**config, "grid_format": grid_format,
+              "horizons": config.get("horizons"),
+              "knowledge_variants": config.get("knowledge_variants") or ["full"],
+              "action_conditions": config.get("action_conditions") or ["true"],
+              "context_k": config.get("context_k"),
+              "interventions": pinned or None}
     # probing_formats.py defines the wire format and its parser, so an edit to it changes
     # what a given answer scores; it belongs in the protocol identity like the rest.
     implementation = {name: file_digest(Path(__file__).with_name(name)) for name in
@@ -245,7 +395,10 @@ def prepare(manifest: dict, out: Path, config: dict, *, check_sources=True) -> d
                 forward_modes=set(config["forward_modes"]),
                 reconstruction_modes=set(config["reconstruction_modes"]),
                 checkpoint_labels=set(config["checkpoints"]), examples=config["examples"],
-                grid_format=grid_format,
+                grid_format=grid_format, horizons=config["horizons"],
+                knowledge_variants=config["knowledge_variants"],
+                action_conditions=config["action_conditions"],
+                interventions=interventions, context_k=config["context_k"],
                 arms=set(config["arms"])):
             job["protocol_sha256"] = protocol["protocol_sha256"]
             job["job_id"] = digest(job)
@@ -432,9 +585,10 @@ def score_jobs(out: Path) -> dict:
                     metrics = native_scores(response, job["target"])
                 else:
                     spec = job.get("grid_contract")
+                    default_tag = "reconstruction" if job["kind"] == "reconstruction" else "next_state"
                     metrics = grid_scores(response, job["target"], start=job.get("start"),
                         background=job["background"],
-                        tag="reconstruction" if job["kind"] == "reconstruction" else "next_state",
+                        tag=job.get("answer_tag") or default_tag,
                         contract=GridContract.from_dict(spec) if spec else None)
                 if status == "perception_error":
                     metrics = {k: 0.0 if isinstance(v, (int, float)) else v for k, v in metrics.items()}

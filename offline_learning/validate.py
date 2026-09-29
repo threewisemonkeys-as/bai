@@ -89,6 +89,22 @@ def make_config(
 # ---------------------------------------------------------------------------
 # Data: (X_t, A_t, X_t+1) transitions from a run's trajectory.csv.
 # ---------------------------------------------------------------------------
+@dataclass(eq=False)
+class Episode:
+    """One unbroken run of steps from a trajectory.csv, for a recursive perception.
+
+    frames[i] is the observation at step i and actions[i] the action taken there, so
+    actions[i] leads frames[i] -> frames[i+1] and there is one more frame than action.
+    A run ends where load_transitions' context walk stops (done, empty row, action
+    outside the whitelist): the frame after the last action is kept, the recursion
+    restarts from "" in the next run. `key` names the run process-wide (csv path +
+    first row) so a scan can be cached by it. Shared by every Transition in the run."""
+
+    key: str
+    frames: list
+    actions: list
+
+
 @dataclass
 class Transition:
     x_t: str
@@ -101,6 +117,15 @@ class Transition:
     # X_t+2..X_t+K. Both are partial at episode edges. (X_t, A_t, X_t+1) stays the center.
     ctx_prev: list = field(default_factory=list)
     ctx_next: list = field(default_factory=list)
+    # Where the row came from: (episode dir name, row index in its trajectory.csv).
+    # Provenance only -- never compared, hashed or shown -- so a caller can name
+    # exact rows (rexpure's --pin-train-file) without depending on glob order.
+    src: tuple = field(default=(), compare=False, repr=False)
+    # The episode run this transition sits in and x_t's index in it (episode.frames[pos]
+    # is x_t, [pos + 1] is x_t1). Set only by load_transitions(recursive=True): a
+    # recursive perception needs every frame from the run's start, not a K window.
+    episode: Episode | None = field(default=None, compare=False, repr=False)
+    pos: int = field(default=-1, compare=False, repr=False)
 
 
 def _row_step(row, action_whitelist):
@@ -111,23 +136,59 @@ def _row_step(row, action_whitelist):
     done = (row.get("Done") or "").strip().lower() in ("true", "1")
     if done or not action or not obs.strip():
         return None
-    if action_whitelist is not None and action.split()[0] not in action_whitelist:
+    if action_whitelist is not None and action_verb(action) not in action_whitelist:
         return None
     return obs, action
 
 
+def _episode_runs(rows, action_whitelist, csv_path) -> dict[int, tuple[Episode, int]]:
+    """Row index -> (its Episode run, position in it), for every usable step. Runs split
+    exactly where the context walk stops (_row_step is None); each keeps the frame after
+    its last action when that row still has an observation (e.g. a death frame)."""
+    at: dict[int, tuple[Episode, int]] = {}
+    i = 0
+    while i < len(rows):
+        if _row_step(rows[i], action_whitelist) is None:
+            i += 1
+            continue
+        start, frames, actions = i, [], []
+        while i < len(rows):
+            step = _row_step(rows[i], action_whitelist)
+            if step is None:
+                break
+            frames.append(step[0])
+            actions.append(step[1])
+            i += 1
+        last = rows[i].get("Observation") if i < len(rows) else None
+        if last and last.strip():
+            frames.append(last)
+        ep = Episode(key=f"{csv_path}#{start}", frames=frames, actions=actions)
+        for p in range(len(actions)):
+            at[start + p] = (ep, p)
+    return at
+
+
+def action_verb(action: str) -> str:
+    """The verb a whitelist names: `click 3 4` and the grid harness's `click:3,4` are both
+    `click`; every other action is its own verb."""
+    return action.split()[0].split(":")[0]
+
+
 def load_transitions(
-    run_dirs: list[Path], action_whitelist: set[str] | None, context_k: int = 0
+    run_dirs: list[Path], action_whitelist: set[str] | None, context_k: int = 0,
+    recursive: bool = False,
 ) -> list[Transition]:
     """Build (X_t, A_t, X_t+1) transitions. When context_k>0, also attach up to K steps of
     temporal context on each side (ctx_prev / ctx_next) so the windowed objectives can show
     P(X_t-K),a_t-K,...,P(X_t),...,P(X_t+K). Context is gathered within the SAME episode CSV
     and stops at any boundary (done / empty / out-of-vocab action), so windows shrink rather
-    than cross episodes."""
+    than cross episodes. recursive=True instead attaches the whole run each transition sits
+    in (Transition.episode / .pos), cut at those same boundaries, for a recursive P."""
     transitions: list[Transition] = []
     for run_dir in run_dirs:
         for csv_path in run_dir.glob("episode_*/trajectory.csv"):
             rows = list(csv.DictReader(csv_path.open()))
+            runs = _episode_runs(rows, action_whitelist, csv_path) if recursive else {}
             for i in range(len(rows) - 1):
                 r, nxt = rows[i], rows[i + 1]
                 action = (r.get("Action") or "").strip()
@@ -135,10 +196,12 @@ def load_transitions(
                 done = (r.get("Done") or "").strip().lower() in ("true", "1")
                 if done or not action or not obs.strip() or not obs_next.strip():
                     continue  # skip episode boundaries / empty rows
-                if action_whitelist is not None and action.split()[0] not in action_whitelist:
+                if action_whitelist is not None and action_verb(action) not in action_whitelist:
                     continue
                 # stored action is already row-major (row, col) -- no swap (see top note)
-                tr = Transition(obs, obs_next, action)
+                tr = Transition(obs, obs_next, action, src=(csv_path.parent.name, i))
+                if recursive:
+                    tr.episode, tr.pos = runs[i]
                 if context_k > 0:
                     # ctx_prev: walk back X_t-1..X_t-K, each (state, outgoing action).
                     prev = []
@@ -170,6 +233,7 @@ def backfill_context_from_source(
     source_dirs: list[Path],
     action_whitelist: set[str] | None,
     context_k: int,
+    recursive: bool = False,
 ) -> list[Transition]:
     """Attach context from the original full trajectory without changing scored targets.
 
@@ -178,11 +242,13 @@ def backfill_context_from_source(
     discards valid temporal context. Match every curated pair back to the identical pair in
     source_dirs and copy its full-trajectory context. Observation wrappers are matched
     verbatim (including Step), which makes the mapping strict and auditable.
+    recursive=True copies the source's episode run (Transition.episode / .pos) as well.
     """
-    if context_k <= 0:
+    if context_k <= 0 and not recursive:
         return transitions
 
-    source = load_transitions(source_dirs, action_whitelist, context_k=context_k)
+    source = load_transitions(source_dirs, action_whitelist, context_k=context_k,
+                              recursive=recursive)
     by_pair: dict[tuple[str, str, str], list[Transition]] = {}
     for tr in source:
         by_pair.setdefault((tr.x_t, tr.action, tr.x_t1), []).append(tr)
@@ -193,7 +259,9 @@ def backfill_context_from_source(
             raise ValueError(
                 f"curated transition {i} was not found verbatim in context source {source_dirs}"
             )
-        contexts = {(tuple(m.ctx_prev), tuple(m.ctx_next)) for m in matches}
+        contexts = {(tuple(m.ctx_prev), tuple(m.ctx_next),
+                     tuple(m.episode.frames[: m.pos + 1]) if recursive else ())
+                    for m in matches}
         if len(contexts) != 1:
             raise ValueError(
                 f"curated transition {i} has {len(contexts)} distinct source contexts; "
@@ -202,6 +270,8 @@ def backfill_context_from_source(
         match = matches[0]
         tr.ctx_prev = list(match.ctx_prev)
         tr.ctx_next = list(match.ctx_next)
+        if recursive:
+            tr.episode, tr.pos = match.episode, match.pos
     return transitions
 
 
@@ -239,14 +309,18 @@ def strip_autumn_obs_metadata(obs: str) -> str:
 
 def strip_transitions_obs_metadata(transitions: list[Transition]) -> list[Transition]:
     """strip_autumn_obs_metadata over every stored state (x_t / x_t1 / both context
-    walks), in place. Must run AFTER backfill_context_from_source: backfill matches
+    walks / the episode run of a recursive load), in place. Must run AFTER backfill_context_from_source: backfill matches
     curated pairs to their source verbatim (including Step), and stripping first
     would collide grid-identical moments recorded at different steps."""
+    stripped = set()  # an Episode is shared by all its transitions: strip it once
     for tr in transitions:
         tr.x_t = strip_autumn_obs_metadata(tr.x_t)
         tr.x_t1 = strip_autumn_obs_metadata(tr.x_t1)
         tr.ctx_prev = [(strip_autumn_obs_metadata(s), a) for s, a in tr.ctx_prev]
         tr.ctx_next = [(a, strip_autumn_obs_metadata(s)) for a, s in tr.ctx_next]
+        if tr.episode is not None and id(tr.episode) not in stripped:
+            stripped.add(id(tr.episode))
+            tr.episode.frames[:] = [strip_autumn_obs_metadata(s) for s in tr.episode.frames]
     return transitions
 
 

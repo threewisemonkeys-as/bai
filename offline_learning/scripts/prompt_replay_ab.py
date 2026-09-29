@@ -95,6 +95,11 @@ def _slice(text: str, start_marker: str, end_marker: str | None = None) -> str:
     return text[i:j]
 
 
+if "The current block was written" not in go.REFLECTION_TEMPLATES["world_knowledge"]:
+    sys.exit("prompt_replay_ab.py A/Bs the AUDIT/TABULATE world-knowledge prompt, which "
+             "was replaced on 2026-09-28 by the plain reflection prompt; check out a "
+             "commit from before then to rerun it.")
+
 # ---- NEW fragments pulled from the live templates (no drift possible) ----
 NEW_REFL_TAIL = _slice(
     go.REFLECTION_TEMPLATES["world_knowledge"], "The current block was written"

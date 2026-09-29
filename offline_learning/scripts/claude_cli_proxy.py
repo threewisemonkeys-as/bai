@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import tempfile
 import time
 import uuid
@@ -36,7 +37,7 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 DEFAULT_SYSTEM_PROMPT = "You are Claude, an AI assistant."
@@ -445,6 +446,7 @@ def create_app(
     alert_after_s: float = 900.0,
     alert_cmd: str | None = None,
     refresh_backoff_s: float = 120.0,
+    disconnect_poll_s: float = 1.0,
 ) -> FastAPI:
     if max_concurrency < 1:
         raise ValueError("max_concurrency must be at least 1")
@@ -590,21 +592,64 @@ def create_app(
                 stderr=asyncio.subprocess.PIPE,
                 cwd=project_dir,
                 env=env,
+                start_new_session=True,  # its own group, so a kill reaches its children
             )
+
+            def kill() -> None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
             try:
                 stdout, stderr = await asyncio.wait_for(
                     process.communicate(stdin_text.encode("utf-8")), timeout=timeout_s,
                 )
             except TimeoutError:
-                process.kill()
+                kill()
                 await process.communicate()
                 raise HTTPException(status_code=504, detail=f"Claude CLI timed out after {timeout_s:g}s")
+            except asyncio.CancelledError:
+                # the caller hung up (see chat_completions): stop paying for the answer
+                kill()
+                await process.wait()
+                raise
         return (process.returncode,
                 scrub_terminal_output(stdout.decode("utf-8", errors="replace")),
                 scrub_terminal_output(stderr.decode("utf-8", errors="replace")))
 
+    async def client_gone(raw: Request) -> None:
+        while not await raw.is_disconnected():
+            await asyncio.sleep(disconnect_poll_s)
+
     @api.post("/v1/chat/completions")
-    async def chat_completions(request: ChatRequest) -> dict[str, Any]:
+    async def chat_completions(request: ChatRequest, raw: Request) -> dict[str, Any]:
+        """complete(), abandoned the moment the caller disconnects. uvicorn does not cancel
+        a handler whose client went away, so without this a caller's timeout left the CLI
+        running to the end: on the 236YW online run, 59 reflections were paid for twice
+        or more after their callers had given up and re-sent them."""
+        t_req = time.time()
+        stage: dict[str, str] = {"at": "queued"}
+        work = asyncio.ensure_future(complete(request, stage))
+        watch = asyncio.ensure_future(client_gone(raw))
+        try:
+            await asyncio.wait({work, watch}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            if not work.done():
+                work.cancel()
+                try:
+                    await work
+                except asyncio.CancelledError:
+                    pass
+            watch.cancel()
+        if work.cancelled():
+            print(f"[proxy] {time.strftime('%H:%M:%S')} CLIENT GONE model={request.model} "
+                  f"after {time.time() - t_req:.1f}s while {stage['at']}"
+                  + (": CLI killed" if stage["at"] == "running" else ""), flush=True)
+            raise HTTPException(status_code=499, detail="client disconnected")
+        return work.result()
+
+    async def complete(request: ChatRequest, stage: dict[str, str]) -> dict[str, Any]:
         prompt = render_prompt(request)
         images = render_images(request)
         command = claude_command(resolved_cli, request.model, system_prompt,
@@ -620,6 +665,7 @@ def create_app(
         try:
             async with semaphore:
                 t_queue = time.time() - t_req
+                stage["at"] = "running"
                 # A subscription usage limit makes the CLI refuse instantly. Instead of
                 # failing the request (the learners retry with a 30 s cap and burn their
                 # budget), HOLD it: poll the CLI every limit_poll_s until it works again
@@ -741,7 +787,7 @@ def main() -> None:
     parser.add_argument(
         "--timeout",
         type=float,
-        default=float(os.getenv("CLAUDE_PROXY_TIMEOUT_SECONDS", "600")),
+        default=float(os.getenv("CLAUDE_PROXY_TIMEOUT_SECONDS", "1800")),
     )
     args = parser.parse_args()
 
