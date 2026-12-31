@@ -294,3 +294,8 @@ cc_craftax/replay_frames/
 # threewisemonkeys-as/nle-code). Its .env-venv holds nle, which is a compiled
 # NetHack 3.6.6 and pins gymnasium — neither belongs in this project's resolve.
 cc_nle/replay.html
+
+# cc_critic/critic-code is the harness of the critic experiments, a submodule (github:
+# threewisemonkeys-as/critic-code, private). .gitmodules has `update = none` for it, so a
+# clone without access skips it. With access:
+#   git submodule update --init --checkout cc_critic/critic-code

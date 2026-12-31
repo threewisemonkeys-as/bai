@@ -17,3 +17,7 @@
 [submodule "cc_nle/nle-code"]
 	path = cc_nle/nle-code
 	url = git@github.com:threewisemonkeys-as/nle-code.git
+[submodule "cc_critic/critic-code"]
+	path = cc_critic/critic-code
+	url = git@github.com:threewisemonkeys-as/critic-code.git
+	update = none
